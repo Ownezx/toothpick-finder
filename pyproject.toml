@@ -23,5 +23,6 @@ Repository = "https://github.com/Ownezx/toothpick-finder"
 [project.scripts]
 tf-detect-toothpick = "detect_toothpick:toothpick_cli"
 tf-detect-apriltag = "detect_apriltag:apriltag_cli"
+tf-triangulate-apriltag = "triangulate_apriltags:main"
 tf-colmap = "colmap:colmap_cli"
 tf-match-toothpicks = "match_toothpicks_3d:main"

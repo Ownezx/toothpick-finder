@@ -797,7 +797,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--project-dir", default="colmap_project")
     parser.add_argument("-d", "--detections-dir", default="tfd_toothpick_output")
-    parser.add_argument("-o", "--output-dir", default="toothpick_3d")
+    parser.add_argument("-o", "--output-dir", default="tf_toothpick_position")
     parser.add_argument(
         "-s",
         "--show-figure",
