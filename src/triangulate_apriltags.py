@@ -5,9 +5,8 @@ Run: tf-triangulate-apriltags -p colmap_project -d tfd_apriltag_output
 Reads AprilTag detections from <image-filename>.json (same convention as the
 toothpick matcher) plus the COLMAP sparse reconstruction. Each tag's four
 corners are triangulated across views via DLT, then a plane is fit through
-all tag centroids and rendered alongside the cameras.
-
-The output AprilTag 3D positions and plane live in the COLMAP world frame.
+all tag centroids. The plot rebases the scene so the plane lies at z=0 and
+cameras sit at z>0; the JSON output stays in the original COLMAP frame.
 """
 
 from __future__ import annotations
@@ -524,6 +523,77 @@ def fit_plane(tags: list[TriangulatedTag]) -> PlaneFit | None:
 
 
 # ---------------------------------------------------------------------------
+# Rebase to plane frame
+# ---------------------------------------------------------------------------
+
+
+def rebase_to_plane_frame(
+    tags: list[TriangulatedTag],
+    plane: PlaneFit,
+    camera_centers: np.ndarray,
+    camera_forwards: np.ndarray,
+) -> tuple[list[TriangulatedTag], PlaneFit, np.ndarray, np.ndarray]:
+    """Rigid transform: fitted plane -> z=0 through origin, cameras -> z>0.
+
+    Builds a right-handed frame (u, v, w) where w is the plane normal oriented
+    toward the cameras, u/v span the plane. The plane's centroid becomes the
+    origin. Returns new tags, a canonical plane in this frame, and transformed
+    camera centres / forward vectors (directions are rotated only).
+    """
+    w = np.asarray(plane.normal, dtype=float)
+    w = w / np.linalg.norm(w)
+
+    mean_camera_offset = (camera_centers - plane.centroid).mean(axis=0)
+    if float(np.dot(w, mean_camera_offset)) < 0.0:
+        w = -w
+
+    u = np.asarray(plane.u, dtype=float)
+    u = u - w * float(np.dot(u, w))  # safety re-orthogonalization
+    u = u / np.linalg.norm(u)
+    v = np.cross(w, u)  # right-handed: u x v = w
+
+    R = np.column_stack([u, v, w])  # columns = new basis expressed in old frame
+    origin = plane.centroid
+
+    def to_new(p: np.ndarray) -> np.ndarray:
+        return R.T @ (np.asarray(p, dtype=float) - origin)
+
+    def vec_to_new(v_old: np.ndarray) -> np.ndarray:
+        return R.T @ np.asarray(v_old, dtype=float)
+
+    new_centers = np.array([to_new(c) for c in camera_centers])
+    new_forwards = np.array([vec_to_new(f) for f in camera_forwards])
+
+    new_tags: list[TriangulatedTag] = []
+    for tag in tags:
+        new_corners = np.full_like(tag.corners_3d, np.nan)
+        valid = np.isfinite(tag.corners_3d).all(axis=1)
+        for i in np.where(valid)[0]:
+            new_corners[i] = to_new(tag.corners_3d[i])
+        new_tags.append(
+            TriangulatedTag(
+                tag_id=tag.tag_id,
+                corners_3d=new_corners,
+                centroid=to_new(tag.centroid),
+                n_views=tag.n_views,
+                rms_px=tag.rms_px,
+            )
+        )
+
+    # The plane in the new frame is exactly z=0 with normal +z.
+    canonical_plane = PlaneFit(
+        centroid=np.zeros(3),
+        normal=np.array([0.0, 0.0, 1.0]),
+        u=np.array([1.0, 0.0, 0.0]),
+        v=np.array([0.0, 1.0, 0.0]),
+        rms_distance=plane.rms_distance,
+        n_points=plane.n_points,
+    )
+
+    return new_tags, canonical_plane, new_centers, new_forwards
+
+
+# ---------------------------------------------------------------------------
 # Plot
 # ---------------------------------------------------------------------------
 
@@ -535,6 +605,7 @@ def save_plot(
     camera_forwards: np.ndarray,
     output: Path,
     show: bool = False,
+    frame_label: str = "COLMAP",
 ) -> None:
     """Render cameras, camera optical axes, tag squares/centroids, and plane."""
     import matplotlib.pyplot as plt
@@ -700,9 +771,7 @@ def save_plot(
         nearest = nearest[np.isfinite(nearest)]
         if nearest.size:
             median_spacing = float(np.median(nearest))
-            spacing_text = (
-                f"Median nearest-camera spacing: {median_spacing:.4g} COLMAP units"
-            )
+            spacing_text = f"Median nearest-camera spacing: {median_spacing:.4g} {frame_label} units"
 
     # Bounds.
     midpoint = (lo + hi) / 2.0
@@ -720,14 +789,18 @@ def save_plot(
     if plane is not None:
         info_lines.append(
             f"Plane fit: {plane.n_points} tags, "
-            f"rms={plane.rms_distance:.4g} COLMAP units"
+            f"rms={plane.rms_distance:.4g} {frame_label} units"
         )
     info_lines.append(spacing_text)
-    info_lines.append("COLMAP scale is arbitrary unless calibrated.")
+    info_lines.append(
+        "Plot frame: plane = z=0, camera side = +z."
+        if frame_label != "COLMAP"
+        else "COLMAP scale is arbitrary unless calibrated."
+    )
 
-    ax.set_xlabel("X (COLMAP units)")
-    ax.set_ylabel("Y (COLMAP units)")
-    ax.set_zlabel("Z (COLMAP units)")
+    ax.set_xlabel(f"X ({frame_label} units)")
+    ax.set_ylabel(f"Y ({frame_label} units)")
+    ax.set_zlabel(f"Z ({frame_label} units)")
     ax.set_title("Triangulated AprilTags and fitted plane")
     ax.text2D(
         0.02,
@@ -755,7 +828,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--project-dir", default="colmap_project")
     parser.add_argument("-d", "--detections-dir", default="tfd_apriltag_output")
-    parser.add_argument("-o", "--output-dir", default="tf_apriltag_postion")
+    parser.add_argument("-o", "--output-dir", default="tf_apriltag_position")
     parser.add_argument(
         "-s",
         "--show-figure",
@@ -814,7 +887,7 @@ def main() -> None:
             plane.rms_distance,
         )
 
-    # Serialize results to JSON.
+    # Serialize results to JSON (COLMAP world frame).
     serializable = {
         "coordinate_frame": "COLMAP world",
         "tags": [
@@ -848,9 +921,30 @@ def main() -> None:
     json_output = output / "apriltag_3d.json"
     json_output.write_text(json.dumps(serializable, indent=2))
 
+    # Rebase the scene so the fitted plane lies at z=0 with cameras at z>0.
+    if plane is not None:
+        plot_tags, plot_plane, plot_centers, plot_forwards = rebase_to_plane_frame(
+            tags, plane, camera_centers, camera_forwards
+        )
+        frame_label = "plane-frame"
+    else:
+        plot_tags, plot_plane, plot_centers, plot_forwards = (
+            tags,
+            None,
+            camera_centers,
+            camera_forwards,
+        )
+        frame_label = "COLMAP"
+
     plot_output = output / "apriltag_3d.png"
     save_plot(
-        tags, plane, camera_centers, camera_forwards, plot_output, args.show_figure
+        plot_tags,
+        plot_plane,
+        plot_centers,
+        plot_forwards,
+        plot_output,
+        args.show_figure,
+        frame_label=frame_label,
     )
 
     LOG.info("Results written to: %s", output.resolve())
