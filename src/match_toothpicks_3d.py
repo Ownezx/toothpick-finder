@@ -693,12 +693,8 @@ def match_lines(
     return results
 
 
-def save_plot(results, observations, camera_centers, output: Path):
+def save_plot(results, observations, camera_centers, output: Path, show: bool = False):
     """Plot infinite toothpick lines and every available COLMAP camera centre."""
-
-    import matplotlib
-
-    matplotlib.use("Agg")
 
     import matplotlib.pyplot as plt
 
@@ -814,6 +810,8 @@ def save_plot(results, observations, camera_centers, output: Path):
 
     fig.tight_layout()
     fig.savefig(output, dpi=200, bbox_inches="tight")
+    if show:
+        plt.show()
     plt.close(fig)
 
 
@@ -826,6 +824,13 @@ def main():
     parser.add_argument("-d", "--detections-dir", default="tfd_toothpick_output")
 
     parser.add_argument("-o", "--output-dir", default="toothpick_3d")
+
+    _ = parser.add_argument(
+        "-s",
+        "--show-figure",
+        action="store_true",
+        help="Shows the figure as they are generated.",
+    )
 
     parser.add_argument(
         "--pixel-tolerance",
@@ -848,6 +853,7 @@ def main():
     project = Path(args.project_dir)
     detections = Path(args.detections_dir)
     output = Path(args.output_dir)
+    show = args.show_figure
 
     output.mkdir(parents=True, exist_ok=True)
 
@@ -898,7 +904,7 @@ def main():
 
     plot_output = output / "toothpick_lines_3d.png"
 
-    save_plot(results, observations, cameras, plot_output)
+    save_plot(results, observations, cameras, plot_output, show)
 
     LOG.info("Found %d 3D toothpick lines. Results: %s", len(results), output.resolve())
 
