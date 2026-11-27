@@ -18,6 +18,9 @@ from pathlib import Path
 
 import numpy as np
 import pycolmap
+from scipy.linalg import lstsq as sp_lstsq
+from scipy.linalg import svd as sp_svd
+from scipy.spatial import cKDTree  # type: ignore
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -27,6 +30,9 @@ LOG = logging.getLogger("match_toothpicks")
 
 JSON_SUFFIX = ".json"
 COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
+
+# Camera models with purely linear projection (no distortion) -> fast path.
+PINHOLE_MODELS = frozenset({"PINHOLE", "SIMPLE_PINHOLE"})
 
 # Numerical tolerances
 EPS_UNIT = 1e-12
@@ -80,6 +86,25 @@ class Hypothesis:
     direction: np.ndarray
     inliers: list[int]
     score: float
+
+
+@dataclass
+class PreparedObservations:
+    """Observation arrays flattened for vectorized batch evaluation."""
+
+    R_all: np.ndarray  # (N, 3, 3)  rotation
+    t_all: np.ndarray  # (N, 3)     translation
+    p0_all: np.ndarray  # (N, 2)     segment start
+    p1_all: np.ndarray  # (N, 2)     segment end
+    image_ids: np.ndarray  # (N,) int64, one id per unique image
+    image_names: list[str]  # len(image_names) unique names
+    cameras: list  # per-observation pycolmap Camera
+    pinhole_ok: bool  # all cameras are distortion-free
+    fx: np.ndarray | None
+    fy: np.ndarray | None
+    cx: np.ndarray | None
+    cy: np.ndarray | None
+    n: int
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -247,7 +272,6 @@ def load_observations(
             counts["empty_json"] += 1
             continue
 
-        # A valid pose is required to back-project this image's lines.
         if pose_error is not None:
             counts["invalid_rays"] += len(raw_lines)
             continue
@@ -268,8 +292,6 @@ def load_observations(
                     )
                 continue
 
-            # Back-project both endpoints; their plane defines the
-            # observation constraint (interpretation plane normal).
             try:
                 ray1_cam = _camera_ray(camera, segment[0])
                 ray2_cam = _camera_ray(camera, segment[1])
@@ -355,53 +377,185 @@ def load_observations(
     return observations, np.asarray(camera_centers)
 
 
-def _project(obs: Observation, xyz: np.ndarray) -> np.ndarray | None:
-    cam = obs.rotation @ xyz + obs.translation
-    if cam[2] <= EPS_CAM_DEPTH:
-        return None
-    try:
-        uv = obs.camera.img_from_cam(cam.tolist())
-        return np.asarray(uv, dtype=float).reshape(2)
-    except Exception:
-        return None
+# ---------------------------------------------------------------------------
+# Vectorized observation arrays
+# ---------------------------------------------------------------------------
 
 
-def _line_observation_error(
-    point: np.ndarray, direction: np.ndarray, obs: Observation, pixel_tol: float
-) -> float | None:
-    """Return max endpoint-to-line distance if within pixel_tol, else None.
-
-    Two points on the 3D line are projected to define the 2D infinite line.
-    No finite-segment overlap test is applied: distinct Hough fragments can
-    represent the same physical toothpick.
-    """
-    pc = obs.rotation @ point + obs.translation
-    dc = obs.rotation @ direction
-
-    if abs(dc[2]) < EPS_DIRECTION:
-        t0 = 0.0
-    else:
-        target_z = max(LINE_MIN_OFFSET, abs(pc[2]) * LINE_OFFSET_FRACTION)
-        t0 = (target_z - pc[2]) / dc[2]
-
-    delta = max(
-        np.linalg.norm(pc + t0 * dc) * LINE_SAMPLE_FRACTION,
-        LINE_SAMPLE_MIN,
+def _camera_model_name(camera) -> str:
+    """Return the COLMAP camera model name across pycolmap versions."""
+    name = getattr(camera, "model_name", None)
+    if isinstance(name, str):
+        return name
+    # Current pycolmap: camera.model is a CameraModelId enum.
+    model = getattr(camera, "model", None)
+    if model is not None and hasattr(model, "name"):
+        return model.name
+    raise AttributeError(
+        f"Cannot determine camera model name from {type(camera).__name__}"
     )
 
-    a = _project(obs, point + t0 * direction)
-    b = _project(obs, point + (t0 + delta) * direction)
-    if a is None or b is None or np.linalg.norm(b - a) < EPS_SEGMENT:
-        return None
 
-    v = b - a
-    v /= np.linalg.norm(v)
+def _prepare_observations(observations: list[Observation]) -> PreparedObservations:
+    n = len(observations)
+    R_all = np.empty((n, 3, 3))
+    t_all = np.empty((n, 3))
+    p0_all = np.empty((n, 2))
+    p1_all = np.empty((n, 2))
+    image_ids = np.empty(n, dtype=np.int64)
+    image_names: list[str] = []
+    name_to_id: dict[str, int] = {}
+    cameras: list = [None] * n
+    model_names: list[str] = [""] * n
 
-    p0, p1 = obs.segment
-    d0 = abs(v[0] * (p0[1] - a[1]) - v[1] * (p0[0] - a[0]))
-    d1 = abs(v[0] * (p1[1] - a[1]) - v[1] * (p1[0] - a[0]))
-    err = max(d0, d1)
-    return err if err <= pixel_tol else None
+    for k, obs in enumerate(observations):
+        R_all[k] = obs.rotation
+        t_all[k] = obs.translation
+        p0_all[k] = obs.segment[0]
+        p1_all[k] = obs.segment[1]
+        cameras[k] = obs.camera
+        model_names[k] = _camera_model_name(obs.camera)
+
+        image_id = name_to_id.get(obs.image_name)
+        if image_id is None:
+            image_id = len(image_names)
+            name_to_id[obs.image_name] = image_id
+            image_names.append(obs.image_name)
+        image_ids[k] = image_id
+
+    pinhole_ok = all(name in PINHOLE_MODELS for name in model_names)
+    fx = fy = cx = cy = None
+    if pinhole_ok:
+        fx = np.empty(n)
+        fy = np.empty(n)
+        cx = np.empty(n)
+        cy = np.empty(n)
+        for k, cam in enumerate(cameras):
+            params = np.asarray(cam.params, dtype=float)
+            if model_names[k] == "PINHOLE":
+                fx[k], fy[k] = params[0], params[1]
+                cx[k], cy[k] = params[2], params[3]
+            else:  # SIMPLE_PINHOLE
+                fx[k] = fy[k] = params[0]
+                cx[k], cy[k] = params[1], params[2]
+
+    return PreparedObservations(
+        R_all=R_all,
+        t_all=t_all,
+        p0_all=p0_all,
+        p1_all=p1_all,
+        image_ids=image_ids,
+        image_names=image_names,
+        cameras=cameras,
+        pinhole_ok=pinhole_ok,
+        fx=fx,
+        fy=fy,
+        cx=cx,
+        cy=cy,
+        n=n,
+    )
+
+
+def _batch_line_errors(
+    prep: PreparedObservations,
+    point: np.ndarray,
+    direction: np.ndarray,
+    pixel_tol: float,
+) -> np.ndarray:
+    """Per-observation endpoint-to-line error, or +inf when rejected.
+
+    Two points on the 3D line at positive camera depths are projected to
+    define the 2D infinite line; the max perpendicular distance from the
+    detected endpoints is returned.  No finite-segment overlap test: distinct
+    Hough fragments can represent the same physical toothpick.
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        R_all = prep.R_all
+        t_all = prep.t_all
+
+        # Camera-space point and direction for every observation.
+        pc = np.einsum("nij,j->ni", R_all, point) + t_all
+        dc = np.einsum("nij,j->ni", R_all, direction)
+
+        dc_z = dc[:, 2]
+        pc_z = pc[:, 2]
+
+        # Choose a sample parameter that keeps points in front of the camera;
+        # this avoids arbitrary world-unit offsets in COLMAP scale.
+        target_z = np.maximum(LINE_MIN_OFFSET, np.abs(pc_z) * LINE_OFFSET_FRACTION)
+        small_dc = np.abs(dc_z) < EPS_DIRECTION
+        safe_dc_z = np.where(small_dc, 1.0, dc_z)
+        t0 = np.where(small_dc, 0.0, (target_z - pc_z) / safe_dc_z)
+
+        center_len = np.linalg.norm(pc + t0[:, None] * dc, axis=1)
+        delta = np.maximum(center_len * LINE_SAMPLE_FRACTION, LINE_SAMPLE_MIN)
+
+        a_3d = point[None, :] + t0[:, None] * direction[None, :]
+        b_3d = point[None, :] + (t0 + delta)[:, None] * direction[None, :]
+
+        cam_a = np.einsum("nij,nj->ni", R_all, a_3d) + t_all
+        cam_b = np.einsum("nij,nj->ni", R_all, b_3d) + t_all
+
+        valid = (cam_a[:, 2] > EPS_CAM_DEPTH) & (cam_b[:, 2] > EPS_CAM_DEPTH)
+
+        if prep.pinhole_ok:
+            # Distortion-free cameras: fully vectorized linear projection.
+            za = cam_a[:, 2]
+            zb = cam_b[:, 2]
+            a_2d = np.stack(
+                [
+                    prep.fx * cam_a[:, 0] / za + prep.cx,
+                    prep.fy * cam_a[:, 1] / za + prep.cy,
+                ],
+                axis=1,
+            )
+            b_2d = np.stack(
+                [
+                    prep.fx * cam_b[:, 0] / zb + prep.cx,
+                    prep.fy * cam_b[:, 1] / zb + prep.cy,
+                ],
+                axis=1,
+            )
+        else:
+            # Fall back to pycolmap per valid observation (distorted cameras).
+            a_2d = np.full((prep.n, 2), np.nan)
+            b_2d = np.full((prep.n, 2), np.nan)
+            for k in np.where(valid)[0]:
+                try:
+                    a_2d[k] = prep.cameras[k].img_from_cam(cam_a[k].tolist())
+                    b_2d[k] = prep.cameras[k].img_from_cam(cam_b[k].tolist())
+                except Exception:
+                    valid[k] = False
+
+        v = b_2d - a_2d
+        v_norm = np.linalg.norm(v, axis=1)
+        valid &= v_norm >= EPS_SEGMENT
+        safe_v = np.where(valid, v_norm, 1.0)
+        v = v / safe_v[:, None]
+
+        p0 = prep.p0_all
+        p1 = prep.p1_all
+        d0 = np.abs(
+            v[:, 0] * (p0[:, 1] - a_2d[:, 1]) - v[:, 1] * (p0[:, 0] - a_2d[:, 0])
+        )
+        d1 = np.abs(
+            v[:, 0] * (p1[:, 1] - a_2d[:, 1]) - v[:, 1] * (p1[:, 0] - a_2d[:, 0])
+        )
+        err = np.maximum(d0, d1)
+
+        return np.where(valid & np.isfinite(err) & (err <= pixel_tol), err, np.inf)
+
+
+def _best_per_image(errors: np.ndarray, image_ids: np.ndarray) -> list[int]:
+    """One observation index per image: the minimum-error inlier."""
+    valid = np.where(np.isfinite(errors))[0]
+    if len(valid) == 0:
+        return []
+    # Primary key = image_id, secondary key = error; first in each group wins.
+    order = valid[np.lexsort((errors[valid], image_ids[valid]))]
+    ids_sorted = image_ids[order]
+    first_mask = np.concatenate(([True], ids_sorted[1:] != ids_sorted[:-1]))
+    return [int(order[k]) for k in np.where(first_mask)[0]]
 
 
 def _intersection_of_planes(a: Observation, b: Observation):
@@ -413,7 +567,9 @@ def _intersection_of_planes(a: Observation, b: Observation):
     direction = _unit(cross)
     A = np.vstack([a.normal, b.normal, direction])
     rhs = np.array([a.normal @ a.center, b.normal @ b.center, 0.0])
-    point = np.linalg.lstsq(A, rhs, rcond=None)[0]
+
+    # Direct LAPACK call; 'gelsy' is fastest for over-determined systems.
+    point = sp_lstsq(A, rhs, lapack_driver="gelsy", check_finite=False)[0]
     return point, direction
 
 
@@ -423,9 +579,10 @@ def _fit_line(obs_indices: list[int], observations: list[Observation]):
     centers = np.vstack([observations[i].center for i in obs_indices])
 
     rhs = np.einsum("ij,ij->i", normals, centers)
-    point = np.linalg.lstsq(normals, rhs, rcond=None)[0]
+    point = sp_lstsq(normals, rhs, lapack_driver="gelsy", check_finite=False)[0]
 
-    _, _, vh = np.linalg.svd(normals)
+    # Direction = smallest right-singular vector of the plane normals.
+    _, _, vh = sp_svd(normals, full_matrices=False, check_finite=False)
     direction = _unit(vh[-1])
 
     # Re-anchor the point to the closest point to the world origin.
@@ -439,6 +596,15 @@ def match_lines(
     min_views: int = DEFAULT_MIN_VIEWS,
     max_hypotheses: int = DEFAULT_MAX_HYPOTHESES,
 ):
+    if not observations:
+        return []
+
+    prep = _prepare_observations(observations)
+    if not prep.pinhole_ok:
+        LOG.info(
+            "Non-pinhole camera model(s) detected; projection falls back "
+            "to per-observation pycolmap calls (slower)."
+        )
 
     # Enumerate cross-image observation pairs as 3D-line hypotheses.
     pairs = []
@@ -461,20 +627,12 @@ def match_lines(
             continue
         point, direction = candidate
 
-        # Score observations and keep the best segment per image, so
-        # multiple Hough fragments from one image cannot inflate support.
-        by_image = {}
-        for k, obs in enumerate(observations):
-            err = _line_observation_error(point, direction, obs, pixel_tol)
-            if err is None:
-                continue
-            name = obs.image_name
-            if name not in by_image or err < by_image[name][1]:
-                by_image[name] = (k, err)
-
-        unique = [value[0] for value in by_image.values()]
-        if len(unique) >= min_views:
-            hypotheses.append(Hypothesis(point, direction, unique, float(len(unique))))
+        errors = _batch_line_errors(prep, point, direction, pixel_tol)
+        inliers = _best_per_image(errors, prep.image_ids)
+        if len(inliers) >= min_views:
+            hypotheses.append(
+                Hypothesis(point, direction, inliers, float(len(inliers)))
+            )
 
     LOG.info("Generated %d valid 3D line hypotheses", len(hypotheses))
 
@@ -485,10 +643,11 @@ def match_lines(
     while remaining:
         best = None
         for h in hypotheses:
+            # h.inliers already holds at most one observation per image,
+            # so len(support) is the number of still-available views.
             support = [i for i in h.inliers if i in remaining]
-            unique_views = len({observations[i].image_name for i in support})
-            if unique_views >= min_views and (best is None or unique_views > best[0]):
-                best = (unique_views, support)
+            if len(support) >= min_views and (best is None or len(support) > best[0]):
+                best = (len(support), support)
 
         if best is None:
             break
@@ -496,16 +655,13 @@ def match_lines(
         support = best[1]
         point, direction = _fit_line(support, observations)
 
-        # Refine against the infinite line; keep the best segment per image.
-        per_image = {}
-        for i in list(remaining):
-            err = _line_observation_error(point, direction, observations[i], pixel_tol)
-            if err is not None:
-                name = observations[i].image_name
-                if name not in per_image or err < per_image[name][1]:
-                    per_image[name] = (i, err)
+        # Refine against the infinite line, restricted to remaining observations.
+        errors = _batch_line_errors(prep, point, direction, pixel_tol)
+        errors_masked = np.full(prep.n, np.inf)
+        remaining_arr = np.fromiter(remaining, dtype=np.int64, count=len(remaining))
+        errors_masked[remaining_arr] = errors[remaining_arr]
 
-        refined = [value[0] for value in per_image.values()]
+        refined = _best_per_image(errors_masked, prep.image_ids)
         if len(refined) < min_views:
             remaining.difference_update(support)
             continue
@@ -590,13 +746,12 @@ def save_plot(results, observations, camera_centers, output: Path, show: bool = 
             va="bottom",
         )
 
-    # Median nearest-neighbour spacing (COLMAP arbitrary units).
+    # Median nearest-neighbour spacing via a KD-tree (O(N log N) not O(N^2)).
     spacing_text = "Median nearest-camera spacing: unavailable"
     if len(camera_centers) >= 2:
-        differences = camera_centers[:, None, :] - camera_centers[None, :, :]
-        distances = np.linalg.norm(differences, axis=2)
-        np.fill_diagonal(distances, np.inf)
-        nearest = np.min(distances, axis=1)
+        tree = cKDTree(camera_centers)
+        dists, _ = tree.query(camera_centers, k=2)
+        nearest = dists[:, 1]
         nearest = nearest[np.isfinite(nearest)]
         if nearest.size:
             median_spacing = float(np.median(nearest))
