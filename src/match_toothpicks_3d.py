@@ -198,6 +198,39 @@ def load_observations(
 
         name = image.name
 
+        # Record the camera centre for every registered COLMAP image,
+        # independently of whether a detection JSON exists or has lines.
+        camera = None
+        R = None
+        t = None
+        center = None
+        pose_error = None
+        try:
+            camera = reconstruction.cameras[image.camera_id]
+            cam_from_world = image.cam_from_world()
+            R = _rotation_matrix(cam_from_world.rotation)
+            t = np.asarray(cam_from_world.translation, dtype=float).reshape(3)
+
+            if (
+                R.shape != (3, 3)
+                or not np.all(np.isfinite(R))
+                or not np.all(np.isfinite(t))
+            ):
+                raise ValueError("Non-finite or malformed COLMAP camera pose")
+
+            # COLMAP pose convention: X_camera = R * X_world + t.
+            center = -R.T @ t
+            if not np.all(np.isfinite(center)):
+                raise ValueError("Computed camera centre is non-finite")
+            camera_centers.append(center)
+        except Exception as exc:
+            pose_error = exc
+            if len(problem_examples) < 10:
+                problem_examples.append(
+                    f"{name}: could not read COLMAP camera pose "
+                    f"({type(exc).__name__}: {exc})"
+                )
+
         json_path = _resolve_detection_json(detections_dir, name)
 
         if json_path is None:
@@ -242,45 +275,12 @@ def load_observations(
             counts["empty_json"] += 1
             continue
 
-        # ---------------------------------------------------------
-        # Load camera and pose
-        # ---------------------------------------------------------
-
-        try:
-            camera = reconstruction.cameras[image.camera_id]
-
-            cam_from_world = image.cam_from_world()
-
-            R = _rotation_matrix(cam_from_world.rotation)
-
-            t = np.asarray(cam_from_world.translation, dtype=float).reshape(3)
-
-            if (
-                R.shape != (3, 3)
-                or not np.all(np.isfinite(R))
-                or not np.all(np.isfinite(t))
-            ):
-                raise ValueError("Non-finite or malformed COLMAP camera pose")
-
-            # Camera centre in COLMAP world coordinates.
-            #
-            # X_camera = R * X_world + t
-            # C_world = -R.T * t
-
-            center = -R.T @ t
-
-        except Exception as exc:
+        # The camera centre has already been recorded above, even if this
+        # image has no detection file. A valid pose is still required to
+        # back-project this image's 2D line observations.
+        if pose_error is not None:
             counts["invalid_rays"] += len(raw_lines)
-
-            if len(problem_examples) < 10:
-                problem_examples.append(
-                    f"{name}: could not read COLMAP camera pose "
-                    f"({type(exc).__name__}: {exc})"
-                )
-
             continue
-
-        camera_centers.append(center)
 
         # ---------------------------------------------------------
         # Process individual 2D line segments
@@ -365,7 +365,7 @@ def load_observations(
         "%d malformed JSON files, "
         "%d invalid segments, "
         "%d invalid back-projections, "
-        "%d usable 2D segments",
+        "%d usable 2D segments, %d valid camera centres",
         counts["registered_images"],
         counts["matched_json"],
         counts["missing_json"],
@@ -374,6 +374,7 @@ def load_observations(
         counts["invalid_segments"],
         counts["invalid_rays"],
         len(observations),
+        len(camera_centers),
     )
 
     if missing_examples:
@@ -693,6 +694,7 @@ def match_lines(
 
 
 def save_plot(results, observations, camera_centers, output: Path):
+    """Plot infinite toothpick lines and every available COLMAP camera centre."""
 
     import matplotlib
 
@@ -700,69 +702,118 @@ def save_plot(results, observations, camera_centers, output: Path):
 
     import matplotlib.pyplot as plt
 
-    fig = plt.figure(figsize=(11, 9))
+    camera_centers = np.asarray(camera_centers, dtype=float).reshape(-1, 3)
+    if len(camera_centers) == 0:
+        raise ValueError("No valid COLMAP camera centres are available to plot.")
 
+    fig = plt.figure(figsize=(13, 10))
     ax = fig.add_subplot(111, projection="3d")
 
-    all_points = [o.center for o in observations] + [camera_centers.mean(axis=0)]
+    # Use the camera trajectory to establish the scene's natural COLMAP
+    # scale. Toothpick lines are clipped for display only; their saved
+    # point/direction representation remains mathematically infinite.
+    camera_min = camera_centers.min(axis=0)
+    camera_max = camera_centers.max(axis=0)
+    camera_span = float(np.max(camera_max - camera_min))
+    scene_span = max(camera_span, 0.1)
+    half_line_length = max(scene_span * 0.65, 0.1)
 
-    if results:
-        all_points += [r["point"] for r in results]
+    plotted_points = [camera_centers]
+    line_segments = []
+    for result in results:
+        p = np.asarray(result["point"], dtype=float).reshape(3)
+        d = _unit(np.asarray(result["direction"], dtype=float).reshape(3))
+        q = (
+            p[None, :]
+            + np.array([-half_line_length, half_line_length])[:, None] * d[None, :]
+        )
+        line_segments.append(q)
+        plotted_points.append(q)
 
-    cloud = np.vstack(all_points)
-
-    span = max(float(np.max(np.ptp(cloud, axis=0))), 0.1)
-
-    half = span * 0.65
-
-    # Plot each toothpick as an infinite supporting line.
-    #
-    # The visualization clips the line to a convenient display
-    # extent, but the stored mathematical representation remains
-    # infinite.
-
-    for idx, result in enumerate(results, 1):
-        p = result["point"]
-        d = result["direction"]
-
-        ts = np.array([-half, half])
-
-        q = p[None, :] + ts[:, None] * d[None, :]
-
+    # Toothpick lines share exactly the same COLMAP world coordinate frame
+    # as the camera centres.
+    for idx, (result, q) in enumerate(zip(results, line_segments), 1):
         ax.plot(
             q[:, 0],
             q[:, 1],
             q[:, 2],
-            linewidth=2.5,
-            label=(f"Toothpick {idx} ({len(result['observations'])} views)"),
+            linewidth=2.8,
+            label=f"Toothpick {idx} ({len(result['observations'])} views)",
         )
 
-    # Plot COLMAP camera centres.
-
+    # Prominent camera markers and labels. Enumeration follows the order
+    # of registered images in the COLMAP reconstruction.
     ax.scatter(
         camera_centers[:, 0],
         camera_centers[:, 1],
         camera_centers[:, 2],
-        s=10,
-        alpha=0.35,
-        label="COLMAP cameras",
+        s=95,
+        marker="^",
+        alpha=0.95,
+        edgecolors="black",
+        linewidths=0.8,
+        depthshade=False,
+        label=f"COLMAP cameras ({len(camera_centers)})",
+        zorder=10,
     )
 
-    ax.set_xlabel("X (COLMAP)")
-    ax.set_ylabel("Y (COLMAP)")
-    ax.set_zlabel("Z (COLMAP)")
+    label_offset = scene_span * 0.018
+    for idx, (x, y, z) in enumerate(camera_centers, 1):
+        ax.text(
+            x,
+            y,
+            z + label_offset,
+            f"C{idx}",
+            fontsize=8,
+            fontweight="bold",
+            ha="left",
+            va="bottom",
+        )
 
-    ax.set_title("Matched toothpicks — fitted 3D infinite lines")
+    # Median nearest-neighbour camera spacing is a useful visual scale
+    # reference, but remains in arbitrary COLMAP units.
+    spacing_text = "Median nearest-camera spacing: unavailable"
+    if len(camera_centers) >= 2:
+        differences = camera_centers[:, None, :] - camera_centers[None, :, :]
+        distances = np.linalg.norm(differences, axis=2)
+        np.fill_diagonal(distances, np.inf)
+        nearest = np.min(distances, axis=1)
+        nearest = nearest[np.isfinite(nearest)]
+        if nearest.size:
+            median_spacing = float(np.median(nearest))
+            spacing_text = (
+                f"Median nearest-camera spacing: {median_spacing:.4g} COLMAP units"
+            )
 
-    if results:
-        ax.legend()
+    cloud = np.vstack(plotted_points)
+    lower = cloud.min(axis=0)
+    upper = cloud.max(axis=0)
+    midpoint = (lower + upper) / 2.0
+    max_range = max(float(np.max(upper - lower)), 0.1)
+    radius = max_range * 0.55
 
+    ax.set_xlim(midpoint[0] - radius, midpoint[0] + radius)
+    ax.set_ylim(midpoint[1] - radius, midpoint[1] + radius)
+    ax.set_zlim(midpoint[2] - radius, midpoint[2] + radius)
     ax.set_box_aspect((1, 1, 1))
 
+    ax.set_xlabel("X (COLMAP units)")
+    ax.set_ylabel("Y (COLMAP units)")
+    ax.set_zlabel("Z (COLMAP units)")
+    ax.set_title("Toothpick 3D infinite lines and registered COLMAP cameras")
+    ax.text2D(
+        0.02,
+        0.97,
+        spacing_text
+        + "\nCOLMAP scale is arbitrary unless calibrated with a known distance.",
+        transform=ax.transAxes,
+        fontsize=9,
+        va="top",
+    )
+    ax.legend(loc="best", fontsize=8)
+
     fig.tight_layout()
-
-    fig.savefig(output, dpi=180)
-
+    fig.savefig(output, dpi=200, bbox_inches="tight")
     plt.close(fig)
 
 
