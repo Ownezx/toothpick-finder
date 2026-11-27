@@ -10,4 +10,5 @@ PROJECT_FILE="$PROJECT_DIR/sparse/project.ini"
 
 colmap gui \
     --database_path "$DATABASE_PATH" \
-    --image_path "$IMAGES_PATH" \
+    --image_path "$PROJECT_DIR/$IMAGES_PATH" \
+    --import_path "$PROJECT_DIR/sparse/0"
