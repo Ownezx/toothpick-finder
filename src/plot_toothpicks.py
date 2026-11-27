@@ -6,11 +6,14 @@ Loads camera poses from COLMAP plus saved results from tf-match-toothpicks
 and tf-triangulate-apriltags. If AprilTag plane data is available, the scene
 is rebased so the fitted plane lies at z=0 and cameras sit at z>0 (the JSON
 files themselves stay in the original COLMAP frame). Toothpick "bases" — their
-intersections with the plane — are shown as distinct markers.
+intersections with the plane — are shown as distinct markers, and each
+toothpick is drawn as a finite segment of TOOTHPICK_LENGTH_CM starting at its
+base and extending toward the camera side.
 
 If the AprilTag result includes a scale estimate (cm per COLMAP unit, derived
 from the known physical tag size), the plot is rendered in centimeters;
-otherwise it stays in arbitrary COLMAP units.
+otherwise it stays in arbitrary COLMAP units and the toothpick length falls
+back to a scene-relative value.
 """
 
 from __future__ import annotations
@@ -35,13 +38,16 @@ COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
 TOOTHPICK_FILENAME = "toothpick_lines_3d.json"
 APRILTAG_FILENAME = "apriltag_3d.json"
 
+# Physical length drawn for each toothpick, from its plane base toward +z.
+TOOTHPICK_LENGTH_CM = 10.0  # cm
+
 # Plot style
 PLOT_FIGSIZE = (13, 10)
 PLOT_DPI = 200
 PLOT_LINE_WIDTH = 2.8
 PLOT_MARKER_SIZE = 95
 PLOT_TAG_MARKER_SIZE = 110
-PLOT_HALF_LINE_FRACTION = 0.65
+PLOT_HALF_LINE_FRACTION = 0.65  # only used as no-scale fallback
 PLOT_LABEL_OFFSET_FRACTION = 0.018
 PLOT_MIN_SPAN = 0.1
 PLOT_RADIUS_FRACTION = 0.55
@@ -289,7 +295,8 @@ def save_plot(
         if tag_centroids_list:
             cloud_parts.append(np.stack(tag_centroids_list))
 
-    # Pre-compute toothpick anchors (in original frame) and their intersections.
+    # -- Toothpick segments ---------------------------------------------
+    # Anchor = plane intersection; direction oriented toward +z (camera side).
     toothpick_segments: list[dict] = []
     intersection_points: list[tuple[np.ndarray, int]] = []
     if toothpicks:
@@ -307,6 +314,10 @@ def save_plot(
             anchor = xf_point(anchor_old) if anchor_old is not None else xf_point(p_old)
             d_new = xf_vec(d_old)
             d_new = d_new / np.linalg.norm(d_new)
+
+            # Only meaningful in the rebased frame (plane at z=0, cams on +z).
+            if rebase is not None and d_new[2] < 0:
+                d_new = -d_new
 
             toothpick_segments.append(
                 {
@@ -329,7 +340,20 @@ def save_plot(
     scene_span = max(float(np.max(hi - lo)), PLOT_MIN_SPAN)
     label_offset = scene_span * PLOT_LABEL_OFFSET_FRACTION
     arrow_len = scene_span * PLOT_CAMERA_ARROW_FRACTION
-    half_line_length = max(scene_span * PLOT_HALF_LINE_FRACTION, PLOT_MIN_SPAN)
+
+    # Toothpick length: 5 cm if scale is known, otherwise a scene-relative
+    # fallback (matches the previous full-line span).
+    if scale_cm is not None:
+        toothpick_length = TOOTHPICK_LENGTH_CM
+    else:
+        toothpick_length = 2.0 * max(
+            scene_span * PLOT_HALF_LINE_FRACTION, PLOT_MIN_SPAN
+        )
+        LOG.warning(
+            "No scale available; drawing toothpicks with a scene-relative "
+            "length instead of %.1f cm.",
+            TOOTHPICK_LENGTH_CM,
+        )
 
     fig = plt.figure(figsize=PLOT_FIGSIZE)
     ax = fig.add_subplot(111, projection="3d")
@@ -368,17 +392,14 @@ def save_plot(
             label="Plane normal",
         )
 
-    # -- Toothpick lines ------------------------------------------------
+    # -- Toothpick finite segments (from base, upward) -------------------
     for idx, seg in enumerate(toothpick_segments, 1):
         anchor = seg["anchor"]
-        d = seg["direction"]
-        seg_pts = np.stack(
-            [anchor - half_line_length * d, anchor + half_line_length * d]
-        )
+        end = anchor + toothpick_length * seg["direction"]
         ax.plot(
-            seg_pts[:, 0],
-            seg_pts[:, 1],
-            seg_pts[:, 2],
+            [anchor[0], end[0]],
+            [anchor[1], end[1]],
+            [anchor[2], end[2]],
             linewidth=PLOT_LINE_WIDTH,
             label=f"Toothpick {idx} ({seg['n_views']} views)",
         )
@@ -526,6 +547,9 @@ def save_plot(
     ]
     if scale_cm is not None:
         info_lines.append(f"Scale: {scale_cm:.4g} cm per COLMAP unit")
+        info_lines.append(f"Toothpick length: {TOOTHPICK_LENGTH_CM:.1f} cm")
+    else:
+        info_lines.append("Toothpick length: scene-relative (no scale)")
     if plane is not None:
         rms_colmap = float(plane["rms_distance"])
         rms_text = (
