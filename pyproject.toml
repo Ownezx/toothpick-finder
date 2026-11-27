@@ -2,10 +2,11 @@
 name = "toothpick-finder"
 version = "0.0.0"
 dependencies = [
-  "apriltag-python==3.4.5",
-  "numpy==2.4.2",
-  "opencv-python==4.13.0.92",
-  "pycolmap==3.13.0",
+    "apriltag-python==3.4.5",
+    "numpy==2.4.2",
+    "opencv-python==4.13.0.92",
+    "matplotlib",
+    "pycolmap==3.13.0",
 ]
 
 requires-python = ">=3.14"
@@ -23,3 +24,4 @@ Repository = "https://github.com/Ownezx/toothpick-finder"
 tf-detect-toothpick = "detect_toothpick:toothpick_cli"
 tf-detect-apriltag = "detect_apriltag:apriltag_cli"
 tf-colmap = "colmap:colmap_cli"
+tf-match-toothpicks = "match_toothpicks_3d:main"
