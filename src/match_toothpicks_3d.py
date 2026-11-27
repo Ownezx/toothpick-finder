@@ -6,6 +6,7 @@ Each detection file is named <image-filename>.json and contains:
     {"lines": [[x1, y1, x2, y2], ...]}
 
 Output 3D lines are infinite; 2D segment endpoints are observations only.
+Results are written to JSON; use tf-show-estimation for the combined 3D plot.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ import numpy as np
 import pycolmap
 from scipy.linalg import lstsq as sp_lstsq
 from scipy.linalg import svd as sp_svd
-from scipy.spatial import cKDTree  # type: ignore
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -56,17 +56,6 @@ DEFAULT_MAX_HYPOTHESES = 50_000
 MAX_PROBLEM_EXAMPLES = 10
 MAX_MISSING_EXAMPLES = 5
 
-# Plot style
-PLOT_FIGSIZE = (13, 10)
-PLOT_DPI = 200
-PLOT_LINE_WIDTH = 2.8
-PLOT_MARKER_SIZE = 95
-PLOT_HALF_LINE_FRACTION = 0.65
-PLOT_LABEL_OFFSET_FRACTION = 0.018
-PLOT_MIN_SPAN = 0.1
-PLOT_RADIUS_FRACTION = 0.55
-PLOT_BOX_ASPECT = (1, 1, 1)
-
 
 @dataclass
 class Observation:
@@ -92,14 +81,14 @@ class Hypothesis:
 class PreparedObservations:
     """Observation arrays flattened for vectorized batch evaluation."""
 
-    R_all: np.ndarray  # (N, 3, 3)  rotation
-    t_all: np.ndarray  # (N, 3)     translation
-    p0_all: np.ndarray  # (N, 2)     segment start
-    p1_all: np.ndarray  # (N, 2)     segment end
-    image_ids: np.ndarray  # (N,) int64, one id per unique image
-    image_names: list[str]  # len(image_names) unique names
-    cameras: list  # per-observation pycolmap Camera
-    pinhole_ok: bool  # all cameras are distortion-free
+    R_all: np.ndarray
+    t_all: np.ndarray
+    p0_all: np.ndarray
+    p1_all: np.ndarray
+    image_ids: np.ndarray
+    image_names: list[str]
+    cameras: list
+    pinhole_ok: bool
     fx: np.ndarray | None
     fy: np.ndarray | None
     cx: np.ndarray | None
@@ -116,11 +105,7 @@ def _unit(v: np.ndarray) -> np.ndarray:
 
 
 def _camera_ray(camera, xy: np.ndarray) -> np.ndarray:
-    """Project pixel to a unit 3D camera ray.
-
-    pycolmap's cam_from_img returns 2D normalized image coordinates, so a
-    third component z=1 is appended to form a bearing.
-    """
+    """Project pixel to a unit 3D camera ray."""
     pixel = np.asarray(xy, dtype=float).reshape(2)
     normalized = camera.cam_from_img(pixel.tolist())
     if normalized is None:
@@ -213,7 +198,6 @@ def load_observations(
         counts["registered_images"] += 1
         name = image.name
 
-        # Record pose for every registered image, even without a JSON file.
         camera = R = t = center = pose_error = None
         try:
             camera = reconstruction.cameras[image.camera_id]
@@ -377,11 +361,6 @@ def load_observations(
     return observations, np.asarray(camera_centers)
 
 
-# ---------------------------------------------------------------------------
-# Vectorized observation arrays
-# ---------------------------------------------------------------------------
-
-
 def _camera_model_name(camera) -> str:
     """Return the COLMAP camera model name across pycolmap versions."""
     name = getattr(camera, "model_name", None)
@@ -466,22 +445,18 @@ def _batch_line_errors(
 
     Two points on the 3D line at positive camera depths are projected to
     define the 2D infinite line; the max perpendicular distance from the
-    detected endpoints is returned.  No finite-segment overlap test: distinct
-    Hough fragments can represent the same physical toothpick.
+    detected endpoints is returned.  No finite-segment overlap test.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
         R_all = prep.R_all
         t_all = prep.t_all
 
-        # Camera-space point and direction for every observation.
         pc = np.einsum("nij,j->ni", R_all, point) + t_all
         dc = np.einsum("nij,j->ni", R_all, direction)
 
         dc_z = dc[:, 2]
         pc_z = pc[:, 2]
 
-        # Choose a sample parameter that keeps points in front of the camera;
-        # this avoids arbitrary world-unit offsets in COLMAP scale.
         target_z = np.maximum(LINE_MIN_OFFSET, np.abs(pc_z) * LINE_OFFSET_FRACTION)
         small_dc = np.abs(dc_z) < EPS_DIRECTION
         safe_dc_z = np.where(small_dc, 1.0, dc_z)
@@ -499,7 +474,6 @@ def _batch_line_errors(
         valid = (cam_a[:, 2] > EPS_CAM_DEPTH) & (cam_b[:, 2] > EPS_CAM_DEPTH)
 
         if prep.pinhole_ok:
-            # Distortion-free cameras: fully vectorized linear projection.
             za = cam_a[:, 2]
             zb = cam_b[:, 2]
             a_2d = np.stack(
@@ -517,7 +491,6 @@ def _batch_line_errors(
                 axis=1,
             )
         else:
-            # Fall back to pycolmap per valid observation (distorted cameras).
             a_2d = np.full((prep.n, 2), np.nan)
             b_2d = np.full((prep.n, 2), np.nan)
             for k in np.where(valid)[0]:
@@ -551,7 +524,6 @@ def _best_per_image(errors: np.ndarray, image_ids: np.ndarray) -> list[int]:
     valid = np.where(np.isfinite(errors))[0]
     if len(valid) == 0:
         return []
-    # Primary key = image_id, secondary key = error; first in each group wins.
     order = valid[np.lexsort((errors[valid], image_ids[valid]))]
     ids_sorted = image_ids[order]
     first_mask = np.concatenate(([True], ids_sorted[1:] != ids_sorted[:-1]))
@@ -568,7 +540,6 @@ def _intersection_of_planes(a: Observation, b: Observation):
     A = np.vstack([a.normal, b.normal, direction])
     rhs = np.array([a.normal @ a.center, b.normal @ b.center, 0.0])
 
-    # Direct LAPACK call; 'gelsy' is fastest for over-determined systems.
     point = sp_lstsq(A, rhs, lapack_driver="gelsy", check_finite=False)[0]
     return point, direction
 
@@ -581,11 +552,9 @@ def _fit_line(obs_indices: list[int], observations: list[Observation]):
     rhs = np.einsum("ij,ij->i", normals, centers)
     point = sp_lstsq(normals, rhs, lapack_driver="gelsy", check_finite=False)[0]
 
-    # Direction = smallest right-singular vector of the plane normals.
     _, _, vh = sp_svd(normals, full_matrices=False, check_finite=False)
     direction = _unit(vh[-1])
 
-    # Re-anchor the point to the closest point to the world origin.
     point = point - direction * np.dot(point, direction)
     return point, direction
 
@@ -606,7 +575,6 @@ def match_lines(
             "to per-observation pycolmap calls (slower)."
         )
 
-    # Enumerate cross-image observation pairs as 3D-line hypotheses.
     pairs = []
     for i in range(len(observations)):
         for j in range(i + 1, len(observations)):
@@ -636,15 +604,12 @@ def match_lines(
 
     LOG.info("Generated %d valid 3D line hypotheses", len(hypotheses))
 
-    # Greedy consensus: pick best-supported line, refit, re-evaluate, remove.
     results = []
     remaining = set(range(len(observations)))
 
     while remaining:
         best = None
         for h in hypotheses:
-            # h.inliers already holds at most one observation per image,
-            # so len(support) is the number of still-available views.
             support = [i for i in h.inliers if i in remaining]
             if len(support) >= min_views and (best is None or len(support) > best[0]):
                 best = (len(support), support)
@@ -655,7 +620,6 @@ def match_lines(
         support = best[1]
         point, direction = _fit_line(support, observations)
 
-        # Refine against the infinite line, restricted to remaining observations.
         errors = _batch_line_errors(prep, point, direction, pixel_tol)
         errors_masked = np.full(prep.n, np.inf)
         remaining_arr = np.fromiter(remaining, dtype=np.int64, count=len(remaining))
@@ -681,129 +645,11 @@ def match_lines(
     return results
 
 
-def save_plot(results, observations, camera_centers, output: Path, show: bool = False):
-    """Plot infinite toothpick lines and every available COLMAP camera centre."""
-    import matplotlib.pyplot as plt
-
-    camera_centers = np.asarray(camera_centers, dtype=float).reshape(-1, 3)
-    if len(camera_centers) == 0:
-        raise ValueError("No valid COLMAP camera centres are available to plot.")
-
-    fig = plt.figure(figsize=PLOT_FIGSIZE)
-    ax = fig.add_subplot(111, projection="3d")
-
-    # Clip long lines for display using the scene's COLMAP scale.
-    camera_min = camera_centers.min(axis=0)
-    camera_max = camera_centers.max(axis=0)
-    scene_span = max(float(np.max(camera_max - camera_min)), PLOT_MIN_SPAN)
-    half_line_length = max(scene_span * PLOT_HALF_LINE_FRACTION, PLOT_MIN_SPAN)
-
-    plotted_points = [camera_centers]
-    line_segments = []
-    for result in results:
-        p = np.asarray(result["point"], dtype=float).reshape(3)
-        d = _unit(np.asarray(result["direction"], dtype=float).reshape(3))
-        q = (
-            p[None, :]
-            + np.array([-half_line_length, half_line_length])[:, None] * d[None, :]
-        )
-        line_segments.append(q)
-        plotted_points.append(q)
-
-    for idx, (result, q) in enumerate(zip(results, line_segments), 1):
-        ax.plot(
-            q[:, 0],
-            q[:, 1],
-            q[:, 2],
-            linewidth=PLOT_LINE_WIDTH,
-            label=f"Toothpick {idx} ({len(result['observations'])} views)",
-        )
-
-    ax.scatter(
-        camera_centers[:, 0],
-        camera_centers[:, 1],
-        camera_centers[:, 2],
-        s=PLOT_MARKER_SIZE,
-        marker="^",
-        alpha=0.95,
-        edgecolors="black",
-        linewidths=0.8,
-        depthshade=False,
-        label=f"COLMAP cameras ({len(camera_centers)})",
-        zorder=10,
-    )
-
-    label_offset = scene_span * PLOT_LABEL_OFFSET_FRACTION
-    for idx, (x, y, z) in enumerate(camera_centers, 1):
-        ax.text(
-            x,
-            y,
-            z + label_offset,
-            f"C{idx}",
-            fontsize=8,
-            fontweight="bold",
-            ha="left",
-            va="bottom",
-        )
-
-    # Median nearest-neighbour spacing via a KD-tree (O(N log N) not O(N^2)).
-    spacing_text = "Median nearest-camera spacing: unavailable"
-    if len(camera_centers) >= 2:
-        tree = cKDTree(camera_centers)
-        dists, _ = tree.query(camera_centers, k=2)
-        nearest = dists[:, 1]
-        nearest = nearest[np.isfinite(nearest)]
-        if nearest.size:
-            median_spacing = float(np.median(nearest))
-            spacing_text = (
-                f"Median nearest-camera spacing: {median_spacing:.4g} COLMAP units"
-            )
-
-    cloud = np.vstack(plotted_points)
-    lower = cloud.min(axis=0)
-    upper = cloud.max(axis=0)
-    midpoint = (lower + upper) / 2.0
-    max_range = max(float(np.max(upper - lower)), PLOT_MIN_SPAN)
-    radius = max_range * PLOT_RADIUS_FRACTION
-
-    ax.set_xlim(midpoint[0] - radius, midpoint[0] + radius)
-    ax.set_ylim(midpoint[1] - radius, midpoint[1] + radius)
-    ax.set_zlim(midpoint[2] - radius, midpoint[2] + radius)
-    ax.set_box_aspect(PLOT_BOX_ASPECT)
-
-    ax.set_xlabel("X (COLMAP units)")
-    ax.set_ylabel("Y (COLMAP units)")
-    ax.set_zlabel("Z (COLMAP units)")
-    ax.set_title("Toothpick 3D infinite lines and registered COLMAP cameras")
-    ax.text2D(
-        0.02,
-        0.97,
-        spacing_text
-        + "\nCOLMAP scale is arbitrary unless calibrated with a known distance.",
-        transform=ax.transAxes,
-        fontsize=9,
-        va="top",
-    )
-    ax.legend(loc="best", fontsize=8)
-
-    fig.tight_layout()
-    fig.savefig(output, dpi=PLOT_DPI, bbox_inches="tight")
-    if show:
-        plt.show()
-    plt.close(fig)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--project-dir", default="colmap_project")
     parser.add_argument("-d", "--detections-dir", default="tfd_toothpick_output")
     parser.add_argument("-o", "--output-dir", default="tf_toothpick_position")
-    parser.add_argument(
-        "-s",
-        "--show-figure",
-        action="store_true",
-        help="Show the generated figure interactively.",
-    )
     parser.add_argument(
         "--pixel-tolerance",
         type=float,
@@ -823,16 +669,17 @@ def main():
     project = Path(args.project_dir)
     detections = Path(args.detections_dir)
     output = Path(args.output_dir)
-    show = args.show_figure
-
     output.mkdir(parents=True, exist_ok=True)
 
-    observations, cameras = load_observations(project, detections)
-    LOG.info("Loaded %d 2D segments from COLMAP-registered images", len(observations))
+    observations, camera_centers = load_observations(project, detections)
+    LOG.info(
+        "Loaded %d 2D segments from COLMAP-registered images (%d cameras)",
+        len(observations),
+        len(camera_centers),
+    )
 
     results = match_lines(observations, args.pixel_tolerance, args.min_views)
 
-    # Serialize infinite lines: point + direction per toothpick.
     serializable = []
     for idx, result in enumerate(results, 1):
         serializable.append(
@@ -861,9 +708,6 @@ def main():
             indent=2,
         )
     )
-
-    plot_output = output / "toothpick_lines_3d.png"
-    save_plot(results, observations, cameras, plot_output, show)
 
     LOG.info(
         "Found %d 3D toothpick lines. Results: %s",
