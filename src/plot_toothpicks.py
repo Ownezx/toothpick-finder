@@ -5,7 +5,8 @@ Run: tf-show-estimation -p colmap_project
 Loads camera poses from COLMAP plus saved results from tf-match-toothpicks
 and tf-triangulate-apriltags. If AprilTag plane data is available, the scene
 is rebased so the fitted plane lies at z=0 and cameras sit at z>0 (the JSON
-files themselves stay in the original COLMAP frame).
+files themselves stay in the original COLMAP frame). Toothpick "bases" — their
+intersections with the plane — are shown as distinct markers.
 """
 
 from __future__ import annotations
@@ -59,7 +60,15 @@ PLOT_CAMERA_ARROW_COLOR = "tab:orange"
 PLOT_CAMERA_ARROW_HEAD = 0.25
 PLOT_CAMERA_ARROW_WIDTH = 1.4
 
-# Rebase
+# Toothpick base (plane-intersection) marker
+PLOT_INTERSECTION_MARKER = "o"
+PLOT_INTERSECTION_SIZE = 70
+PLOT_INTERSECTION_COLOR = "tab:red"
+PLOT_INTERSECTION_EDGE_COLOR = "black"
+PLOT_INTERSECTION_EDGE_WIDTH = 1.0
+PLOT_INTERSECTION_LABEL_PREFIX = "B"
+
+# Rebase / numeric
 EPS_UNIT = 1e-12
 EPS_PARALLEL = 1e-6
 PLANE_Z = 0.0
@@ -67,10 +76,10 @@ PLANE_Z = 0.0
 
 @dataclass
 class RebaseFrame:
-    """Rigid transform: old -> new. Point: R.T @ (p - origin). Vec: R.T @ v."""
+    """Rigid transform: point -> R.T @ (p - origin); vector -> R.T @ v."""
 
-    R: np.ndarray  # (3, 3) columns are new basis in old frame
-    origin: np.ndarray  # (3,) origin in old frame
+    R: np.ndarray
+    origin: np.ndarray
 
     def point(self, p: np.ndarray) -> np.ndarray:
         return self.R.T @ (np.asarray(p, dtype=float) - self.origin)
@@ -158,19 +167,16 @@ def load_apriltags(directory: Path) -> tuple[list[dict], dict | None] | None:
 def compute_rebase(plane: dict, camera_centers: np.ndarray) -> RebaseFrame:
     """Build a frame with the plane at z=0 and cameras on +z."""
     normal = np.asarray(plane["normal"], dtype=float)
-    normal /= np.linalg.norm(normal)
+    normal = normal / np.linalg.norm(normal)
     origin = np.asarray(plane["centroid"], dtype=float)
     u_hint = np.asarray(plane["u"], dtype=float)
 
-    # Orient plane normal toward the cameras so cameras end up on +z.
     mean_offset = (camera_centers - origin).mean(axis=0)
     if float(np.dot(normal, mean_offset)) < 0.0:
         normal = -normal
 
-    # Orthonormal basis (u, v, w = normal), right-handed: u x v = w.
     u = u_hint - normal * float(np.dot(u_hint, normal))
     if np.linalg.norm(u) < EPS_UNIT:
-        # Fallback: pick any axis orthogonal to normal.
         tmp = np.array([1.0, 0.0, 0.0])
         if abs(float(np.dot(tmp, normal))) > 0.9:
             tmp = np.array([0.0, 1.0, 0.0])
@@ -180,6 +186,29 @@ def compute_rebase(plane: dict, camera_centers: np.ndarray) -> RebaseFrame:
 
     R = np.column_stack([u, v, normal])
     return RebaseFrame(R=R, origin=origin)
+
+
+def _compute_intersection_old(
+    point: np.ndarray,
+    direction: np.ndarray,
+    plane: dict | None,
+) -> np.ndarray | None:
+    """Fallback intersection when JSON does not include it."""
+    if plane is None:
+        return None
+    pc = np.asarray(plane["centroid"], dtype=float)
+    pn = np.asarray(plane["normal"], dtype=float)
+    n = np.linalg.norm(pn)
+    if n < EPS_UNIT:
+        return None
+    pn = pn / n
+    denom = float(np.dot(pn, direction))
+    if abs(denom) < EPS_PARALLEL:
+        return None
+    t = float(np.dot(pn, pc - point)) / denom
+    if not np.isfinite(t):
+        return None
+    return point + t * direction
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +229,6 @@ def save_plot(
     import matplotlib.pyplot as plt
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
-    # Apply rebase to every point (identity if rebase is None).
     def xf_point(p):
         return rebase.point(p) if rebase is not None else np.asarray(p, dtype=float)
 
@@ -210,7 +238,7 @@ def save_plot(
     centers = np.stack([xf_point(c) for c in camera_centers])
     forwards = np.stack([xf_vec(f) for f in camera_forwards])
 
-    # -- Gather plot points to establish scene span -----------------------
+    # -- Gather plot points ----------------------------------------------
     cloud_parts = [centers]
     tag_centroids_list: list[np.ndarray] = []
     if tags:
@@ -222,14 +250,40 @@ def save_plot(
         if tag_centroids_list:
             cloud_parts.append(np.stack(tag_centroids_list))
 
-    # Toothpick anchors (rebased).
-    toothpick_segments: list[tuple[np.ndarray, np.ndarray, int]] = []
+    # Pre-compute toothpick anchors (in original frame) and their intersections.
+    toothpick_segments: list[dict] = []
+    intersection_points: list[tuple[np.ndarray, int]] = []
     if toothpicks:
         for tp in toothpicks:
-            p_new = xf_point(tp["point"])
-            d_new = xf_vec(tp["direction"])
-            d_new /= np.linalg.norm(d_new)
-            toothpick_segments.append((p_new, d_new, len(tp.get("observations", []))))
+            p_old = np.asarray(tp["point"], dtype=float).reshape(3)
+            d_old = np.asarray(tp["direction"], dtype=float).reshape(3)
+            d_old = d_old / np.linalg.norm(d_old)
+
+            # Prefer the intersection reported by tf-match-toothpicks.
+            inter_old = tp.get("plane_intersection")
+            if inter_old is not None:
+                anchor_old = np.asarray(inter_old, dtype=float).reshape(3)
+            else:
+                anchor_old = _compute_intersection_old(p_old, d_old, plane)
+
+            anchor = xf_point(anchor_old) if anchor_old is not None else xf_point(p_old)
+            d_new = xf_vec(d_old)
+            d_new = d_new / np.linalg.norm(d_new)
+
+            toothpick_segments.append(
+                {
+                    "anchor": anchor,
+                    "direction": d_new,
+                    "n_views": len(tp.get("observations", [])),
+                    "has_intersection": anchor_old is not None,
+                    "toothpick_id": tp.get("toothpick_id", -1),
+                }
+            )
+            if anchor_old is not None:
+                intersection_points.append((anchor, tp.get("toothpick_id", -1)))
+
+    if toothpick_segments:
+        cloud_parts.extend(seg["anchor"] for seg in toothpick_segments)
 
     cloud = np.vstack(cloud_parts)
     lo = cloud.min(axis=0)
@@ -242,7 +296,7 @@ def save_plot(
     fig = plt.figure(figsize=PLOT_FIGSIZE)
     ax = fig.add_subplot(111, projection="3d")
 
-    # -- Plane (drawn first, behind everything) ---------------------------
+    # -- Plane (drawn first, behind everything) --------------------------
     if plane is not None and rebase is not None:
         half = scene_span * 0.5 * (1.0 + PLOT_PLANE_MARGIN_FRACTION)
         plane_corners = np.array(
@@ -276,32 +330,58 @@ def save_plot(
             label="Plane normal",
         )
 
-    # -- Toothpick lines --------------------------------------------------
-    for idx, (p, d, n_views) in enumerate(toothpick_segments, 1):
-        # Anchor at intersection with z = PLANE_Z (rebased frame).
-        if rebase is not None and abs(d[2]) > EPS_PARALLEL:
-            t = (PLANE_Z - p[2]) / d[2]
-            anchor = p + t * d
-        elif rebase is not None:
-            anchor = p.copy()
-            anchor[2] = PLANE_Z
-        else:
-            anchor = p - float(np.dot(p, d)) * d
-        seg = np.stack([anchor - half_line_length * d, anchor + half_line_length * d])
+    # -- Toothpick lines ------------------------------------------------
+    for idx, seg in enumerate(toothpick_segments, 1):
+        anchor = seg["anchor"]
+        d = seg["direction"]
+        seg_pts = np.stack(
+            [anchor - half_line_length * d, anchor + half_line_length * d]
+        )
         ax.plot(
-            seg[:, 0],
-            seg[:, 1],
-            seg[:, 2],
+            seg_pts[:, 0],
+            seg_pts[:, 1],
+            seg_pts[:, 2],
             linewidth=PLOT_LINE_WIDTH,
-            label=f"Toothpick {idx} ({n_views} views)",
+            label=f"Toothpick {idx} ({seg['n_views']} views)",
         )
 
-    # -- Tag squares + centroids + labels ---------------------------------
+    # -- Toothpick bases (plane intersections) --------------------------
+    if intersection_points:
+        pts = np.stack([p for p, _ in intersection_points])
+        ax.scatter(
+            pts[:, 0],
+            pts[:, 1],
+            pts[:, 2],
+            s=PLOT_INTERSECTION_SIZE,
+            marker=PLOT_INTERSECTION_MARKER,
+            color=PLOT_INTERSECTION_COLOR,
+            edgecolors=PLOT_INTERSECTION_EDGE_COLOR,
+            linewidths=PLOT_INTERSECTION_EDGE_WIDTH,
+            alpha=0.95,
+            depthshade=False,
+            zorder=11,
+            label=f"Toothpick bases ({len(pts)})",
+        )
+        for p, tid in intersection_points:
+            ax.text(
+                p[0],
+                p[1],
+                p[2] + label_offset,
+                f"{PLOT_INTERSECTION_LABEL_PREFIX}{tid}",
+                fontsize=8,
+                fontweight="bold",
+                ha="left",
+                va="bottom",
+                color=PLOT_INTERSECTION_COLOR,
+            )
+
+    # -- Tags ----------------------------------------------------------
     if tags:
         for tag in tags:
             corners_3d = [xf_point(c) for c in tag["corners"] if c is not None]
             if len(corners_3d) == 4:
-                loop = np.vstack([np.stack(corners_3d), np.stack(corners_3d)[0:1]])
+                arr = np.stack(corners_3d)
+                loop = np.vstack([arr, arr[0:1]])
                 ax.plot(
                     loop[:, 0],
                     loop[:, 1],
@@ -337,7 +417,7 @@ def save_plot(
                 va="bottom",
             )
 
-    # -- Cameras ----------------------------------------------------------
+    # -- Cameras -------------------------------------------------------
     ax.scatter(
         centers[:, 0],
         centers[:, 1],
@@ -377,7 +457,7 @@ def save_plot(
             va="bottom",
         )
 
-    # -- Camera spacing note ----------------------------------------------
+    # -- Camera spacing note -------------------------------------------
     spacing_text = "Median nearest-camera spacing: unavailable"
     if len(centers) >= 2:
         tree = cKDTree(centers)
@@ -390,7 +470,7 @@ def save_plot(
                 f"Median nearest-camera spacing: {median_spacing:.4g} scene units"
             )
 
-    # -- Bounds -----------------------------------------------------------
+    # -- Bounds --------------------------------------------------------
     midpoint = (lo + hi) / 2.0
     max_range = max(float(np.max(hi - lo)), PLOT_MIN_SPAN)
     radius = max_range * PLOT_RADIUS_FRACTION
@@ -399,9 +479,11 @@ def save_plot(
     ax.set_zlim(midpoint[2] - radius, midpoint[2] + radius)
     ax.set_box_aspect(PLOT_BOX_ASPECT)
 
+    n_toothpicks = len(toothpick_segments)
+    n_bases = len(intersection_points)
     info_lines = [
         f"Cameras: {len(centers)}",
-        f"Toothpicks: {len(toothpick_segments)}",
+        f"Toothpicks: {n_toothpicks} ({n_bases} with plane bases)",
         f"AprilTags: {len(tags) if tags else 0}",
     ]
     if plane is not None:

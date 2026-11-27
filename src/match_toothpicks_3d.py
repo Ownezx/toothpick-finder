@@ -6,6 +6,11 @@ Each detection file is named <image-filename>.json and contains:
     {"lines": [[x1, y1, x2, y2], ...]}
 
 Output 3D lines are infinite; 2D segment endpoints are observations only.
+
+If the AprilTag plane result is available (default: tf_apriltag_position/
+apriltag_3d.json), each toothpick's intersection with that plane is also
+computed and reported as the physical "base" of the toothpick.
+
 Results are written to JSON; use tf-show-estimation for the combined 3D plot.
 """
 
@@ -34,12 +39,17 @@ COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
 # Camera models with purely linear projection (no distortion) -> fast path.
 PINHOLE_MODELS = frozenset({"PINHOLE", "SIMPLE_PINHOLE"})
 
+# AprilTag plane lookup (matches tf-triangulate-apriltags default output).
+DEFAULT_PLANE_DIR = "tf_apriltag_position"
+APRILTAG_PLANE_FILENAME = "apriltag_3d.json"
+
 # Numerical tolerances
 EPS_UNIT = 1e-12
 EPS_SEGMENT = 1e-6
 EPS_CAM_DEPTH = 1e-8
 EPS_DIRECTION = 1e-10
 EPS_PARALLEL_SIN = float(np.sin(np.deg2rad(2.0)))
+PLANE_PARALLEL_TOL = 1e-6  # |n . d| below this -> line parallel to plane
 
 # 3D-line projection sampling (avoids fixed world-unit offsets in COLMAP scale)
 LINE_MIN_OFFSET = 0.1
@@ -163,6 +173,62 @@ def _resolve_detection_json(detections_dir: Path, image_name: str) -> Path | Non
         detections_dir / f"{Path(image_name).name}{JSON_SUFFIX}",
     )
     return next((c for c in candidates if c.is_file()), None)
+
+
+def load_plane(plane_dir: Path) -> tuple[np.ndarray, np.ndarray] | None:
+    """Load AprilTag fitted plane (centroid, unit normal) from JSON, or None."""
+    path = plane_dir / APRILTAG_PLANE_FILENAME
+    if not path.is_file():
+        LOG.warning("AprilTag plane file not found at %s", path)
+        return None
+
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        LOG.warning("Cannot read plane file %s: %s", path, exc)
+        return None
+
+    plane = payload.get("plane")
+    if plane is None:
+        LOG.warning("No 'plane' entry in %s (AprilTag fit may have failed).", path)
+        return None
+
+    try:
+        centroid = np.asarray(plane["centroid"], dtype=float).reshape(3)
+        normal = np.asarray(plane["normal"], dtype=float).reshape(3)
+    except (KeyError, TypeError, ValueError) as exc:
+        LOG.warning("Malformed plane entry in %s: %s", path, exc)
+        return None
+
+    n = np.linalg.norm(normal)
+    if not np.isfinite(n) or n < EPS_UNIT:
+        LOG.warning("Degenerate plane normal in %s", path)
+        return None
+    if not np.all(np.isfinite(centroid)):
+        LOG.warning("Non-finite plane centroid in %s", path)
+        return None
+
+    return centroid, normal / n
+
+
+def line_plane_intersection(
+    point: np.ndarray,
+    direction: np.ndarray,
+    plane_centroid: np.ndarray,
+    plane_normal: np.ndarray,
+) -> tuple[np.ndarray, float] | None:
+    """Intersect an infinite 3D line with a plane.
+
+    Returns (intersection_point, t) where the intersection is
+    `point + t * direction`, or None if the line is parallel to the plane.
+    """
+    denom = float(np.dot(plane_normal, direction))
+    if abs(denom) < PLANE_PARALLEL_TOL:
+        return None
+    t = float(np.dot(plane_normal, plane_centroid - point)) / denom
+    if not np.isfinite(t):
+        return None
+    return point + t * direction, t
 
 
 def load_observations(
@@ -651,6 +717,15 @@ def main():
     parser.add_argument("-d", "--detections-dir", default="tfd_toothpick_output")
     parser.add_argument("-o", "--output-dir", default="tf_toothpick_position")
     parser.add_argument(
+        "-P",
+        "--plane-dir",
+        default=DEFAULT_PLANE_DIR,
+        help=(
+            "Directory containing apriltag_3d.json (the fitted plane). "
+            "If missing, toothpick-plane intersections are omitted."
+        ),
+    )
+    parser.add_argument(
         "--pixel-tolerance",
         type=float,
         default=DEFAULT_PIXEL_TOL,
@@ -668,8 +743,22 @@ def main():
 
     project = Path(args.project_dir)
     detections = Path(args.detections_dir)
+    plane_dir = Path(args.plane_dir)
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
+
+    # Load AprilTag plane first so intersections can be reported alongside lines.
+    plane_data = load_plane(plane_dir)
+    if plane_data is None:
+        LOG.warning(
+            "No AprilTag plane available at %s; toothpick-plane intersections "
+            "will be omitted from output.",
+            (plane_dir / APRILTAG_PLANE_FILENAME).resolve(),
+        )
+        plane_source: str | None = None
+    else:
+        plane_source = str((plane_dir / APRILTAG_PLANE_FILENAME).resolve())
+        LOG.info("Loaded AprilTag plane for toothpick-plane intersection.")
 
     observations, camera_centers = load_observations(project, detections)
     LOG.info(
@@ -681,21 +770,38 @@ def main():
     results = match_lines(observations, args.pixel_tolerance, args.min_views)
 
     serializable = []
+    n_intersections = 0
     for idx, result in enumerate(results, 1):
-        serializable.append(
-            {
-                "toothpick_id": idx,
-                "point": result["point"].tolist(),
-                "direction": result["direction"].tolist(),
-                "observations": [
-                    {
-                        "image": observations[i].image_name,
-                        "line_index": observations[i].line_index,
-                    }
-                    for i in result["observations"]
-                ],
-            }
-        )
+        entry = {
+            "toothpick_id": idx,
+            "point": result["point"].tolist(),
+            "direction": result["direction"].tolist(),
+            "plane_intersection": None,
+            "plane_t": None,
+            "observations": [
+                {
+                    "image": observations[i].image_name,
+                    "line_index": observations[i].line_index,
+                }
+                for i in result["observations"]
+            ],
+        }
+
+        if plane_data is not None:
+            plane_centroid, plane_normal = plane_data
+            inter = line_plane_intersection(
+                np.asarray(result["point"], dtype=float),
+                np.asarray(result["direction"], dtype=float),
+                plane_centroid,
+                plane_normal,
+            )
+            if inter is not None:
+                ip, t = inter
+                entry["plane_intersection"] = ip.tolist()
+                entry["plane_t"] = float(t)
+                n_intersections += 1
+
+        serializable.append(entry)
 
     json_output = output / "toothpick_lines_3d.json"
     json_output.write_text(
@@ -703,6 +809,7 @@ def main():
             {
                 "coordinate_frame": "COLMAP world",
                 "line_type": "infinite",
+                "plane_source": plane_source,
                 "lines": serializable,
             },
             indent=2,
@@ -710,8 +817,9 @@ def main():
     )
 
     LOG.info(
-        "Found %d 3D toothpick lines. Results: %s",
+        "Found %d 3D toothpick lines (%d with plane intersections). Results: %s",
         len(results),
+        n_intersections,
         output.resolve(),
     )
 
