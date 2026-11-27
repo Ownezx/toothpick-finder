@@ -4,8 +4,14 @@ Run: tf-triangulate-apriltags -p colmap_project -d tfd_apriltag_output
 
 Reads AprilTag detections from <image-filename>.json plus the COLMAP sparse
 reconstruction. Each tag's four corners are triangulated across views via
-DLT, then a plane is fit through all tag centroids. Results are written to
-JSON; use tf-show-estimation for combined 3D visualization.
+DLT, then a plane is fit through all tag centroids.
+
+Because the physical side length of each AprilTag is known, the reconstruction
+is metrically scaled: the median observed tag side (in COLMAP units) is
+compared to the known side length, yielding a cm-per-COLMAP-unit factor.
+
+Results are written to JSON; use tf-show-estimation for combined 3D
+visualization.
 """
 
 from __future__ import annotations
@@ -34,12 +40,17 @@ CORNERS_PER_TAG = 4
 # Numeric tolerances
 EPS_CAM_DEPTH = 1e-8
 EPS_HOMOG = 1e-12
+EPS_SCALE = 1e-12
 
 # Triangulation / plane defaults
 DEFAULT_MIN_VIEWS = 2
 DEFAULT_RMS_TOL_PX = 8.0
 MIN_POINTS_FOR_PLANE = 3
 PLANE_OUTLIER_FACTOR = 3.0
+
+# Physical reference: default AprilTag side length (cm). Used to recover the
+# absolute scale of the COLMAP reconstruction (cm per COLMAP unit).
+DEFAULT_TAG_SIZE_CM = 4.0
 
 # Diagnostic caps
 MAX_PROBLEM_EXAMPLES = 10
@@ -74,6 +85,15 @@ class PlaneFit:
     v: np.ndarray
     rms_distance: float
     n_points: int
+
+
+@dataclass
+class ScaleEstimate:
+    tag_size_cm: float
+    median_tag_side_colmap: float
+    cm_per_colmap_unit: float
+    colmap_units_per_cm: float
+    n_sides: int
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +505,58 @@ def fit_plane(tags: list[TriangulatedTag]) -> PlaneFit | None:
 
 
 # ---------------------------------------------------------------------------
+# Scale estimation
+# ---------------------------------------------------------------------------
+
+
+def estimate_scale(
+    tags: list[TriangulatedTag], tag_size_cm: float
+) -> ScaleEstimate | None:
+    """Estimate cm-per-COLMAP-unit from the known physical AprilTag size.
+
+    For every tag with all four corners triangulated, the four side lengths are
+    measured (adjacent corners in the detection's cyclic order). The median
+    across all measured sides is the observed tag size in COLMAP units; the
+    known physical size then gives the absolute scale.
+
+    Returns None if the tag size is invalid or no fully-triangulated tags exist.
+    """
+    if tag_size_cm <= 0 or not np.isfinite(tag_size_cm):
+        LOG.warning("Ignoring invalid tag size: %s cm", tag_size_cm)
+        return None
+
+    side_lengths: list[float] = []
+    for tag in tags:
+        if not np.isfinite(tag.corners_3d).all():
+            continue  # need all four corners to identify true sides
+        corners = tag.corners_3d
+        for i in range(CORNERS_PER_TAG):
+            j = (i + 1) % CORNERS_PER_TAG
+            side_lengths.append(float(np.linalg.norm(corners[j] - corners[i])))
+
+    if not side_lengths:
+        return None
+
+    sides = np.asarray(side_lengths, dtype=float)
+    sides = sides[np.isfinite(sides) & (sides > EPS_SCALE)]
+    if sides.size == 0:
+        return None
+
+    median_side_colmap = float(np.median(sides))
+    if median_side_colmap < EPS_SCALE:
+        return None
+
+    cm_per_colmap_unit = tag_size_cm / median_side_colmap
+    return ScaleEstimate(
+        tag_size_cm=float(tag_size_cm),
+        median_tag_side_colmap=median_side_colmap,
+        cm_per_colmap_unit=cm_per_colmap_unit,
+        colmap_units_per_cm=1.0 / cm_per_colmap_unit,
+        n_sides=int(sides.size),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -505,6 +577,15 @@ def main() -> None:
         type=float,
         default=DEFAULT_RMS_TOL_PX,
         help="Max corner reprojection RMS (pixels) before dropping a view.",
+    )
+    parser.add_argument(
+        "--tag-size-cm",
+        type=float,
+        default=DEFAULT_TAG_SIZE_CM,
+        help=(
+            "Known physical AprilTag side length in cm. Used to recover the "
+            "absolute scale of the COLMAP reconstruction."
+        ),
     )
     args = parser.parse_args()
 
@@ -546,8 +627,54 @@ def main() -> None:
             plane.rms_distance,
         )
 
+    scale = estimate_scale(tags, args.tag_size_cm)
+    if scale is None:
+        LOG.warning(
+            "Scale estimation skipped: no tags with all 4 corners triangulated "
+            "(needed to measure the known %.3g cm side length).",
+            args.tag_size_cm,
+        )
+    else:
+        LOG.info(
+            "Scale estimate: %.4g cm per COLMAP unit "
+            "(median tag side = %.4g COLMAP units over %d sides, "
+            "physical tag size = %.3g cm)",
+            scale.cm_per_colmap_unit,
+            scale.median_tag_side_colmap,
+            scale.n_sides,
+            scale.tag_size_cm,
+        )
+
+    # ---- Serialize -----------------------------------------------------
+    plane_dict: dict | None = None
+    if plane is not None:
+        plane_dict = {
+            "centroid": plane.centroid.tolist(),
+            "normal": plane.normal.tolist(),
+            "u": plane.u.tolist(),
+            "v": plane.v.tolist(),
+            "rms_distance": float(plane.rms_distance),
+            "n_points": int(plane.n_points),
+        }
+        if scale is not None:
+            plane_dict["rms_distance_cm"] = (
+                float(plane.rms_distance) * scale.cm_per_colmap_unit
+            )
+
+    scale_dict: dict | None = None
+    if scale is not None:
+        scale_dict = {
+            "method": "median AprilTag side length (known physical size)",
+            "tag_size_cm": scale.tag_size_cm,
+            "median_tag_side_colmap": scale.median_tag_side_colmap,
+            "cm_per_colmap_unit": scale.cm_per_colmap_unit,
+            "colmap_units_per_cm": scale.colmap_units_per_cm,
+            "n_sides": scale.n_sides,
+        }
+
     serializable = {
         "coordinate_frame": "COLMAP world",
+        "scale": scale_dict,
         "tags": [
             {
                 "tag_id": int(tag.tag_id),
@@ -565,16 +692,7 @@ def main() -> None:
             }
             for tag in tags
         ],
-        "plane": None
-        if plane is None
-        else {
-            "centroid": plane.centroid.tolist(),
-            "normal": plane.normal.tolist(),
-            "u": plane.u.tolist(),
-            "v": plane.v.tolist(),
-            "rms_distance": float(plane.rms_distance),
-            "n_points": int(plane.n_points),
-        },
+        "plane": plane_dict,
     }
     json_output = output / "apriltag_3d.json"
     json_output.write_text(json.dumps(serializable, indent=2))

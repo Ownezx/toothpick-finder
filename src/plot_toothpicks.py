@@ -7,6 +7,10 @@ and tf-triangulate-apriltags. If AprilTag plane data is available, the scene
 is rebased so the fitted plane lies at z=0 and cameras sit at z>0 (the JSON
 files themselves stay in the original COLMAP frame). Toothpick "bases" — their
 intersections with the plane — are shown as distinct markers.
+
+If the AprilTag result includes a scale estimate (cm per COLMAP unit, derived
+from the known physical tag size), the plot is rendered in centimeters;
+otherwise it stays in arbitrary COLMAP units.
 """
 
 from __future__ import annotations
@@ -72,6 +76,10 @@ PLOT_INTERSECTION_LABEL_PREFIX = "B"
 EPS_UNIT = 1e-12
 EPS_PARALLEL = 1e-6
 PLANE_Z = 0.0
+
+# Unit labels
+UNITS_CM = "cm"
+UNITS_COLMAP = "COLMAP units"
 
 
 @dataclass
@@ -150,13 +158,33 @@ def load_toothpicks(directory: Path) -> list[dict] | None:
     return data.get("lines", [])
 
 
-def load_apriltags(directory: Path) -> tuple[list[dict], dict | None] | None:
+def load_apriltags(
+    directory: Path,
+) -> tuple[list[dict], dict | None, dict | None] | None:
     path = directory / APRILTAG_FILENAME
     if not path.is_file():
         LOG.warning("AprilTag results not found at %s", path)
         return None
     data = json.loads(path.read_text())
-    return data.get("tags", []), data.get("plane")
+    return data.get("tags", []), data.get("plane"), data.get("scale")
+
+
+def _extract_scale_cm(scale_data: dict | None) -> float | None:
+    """Return cm-per-COLMAP-unit from a scale block, or None if unavailable."""
+    if not isinstance(scale_data, dict):
+        return None
+    value = scale_data.get("cm_per_colmap_unit")
+    if value is None:
+        return None
+    try:
+        value = float(value)
+    except TypeError, ValueError:
+        LOG.warning("Non-numeric cm_per_colmap_unit in AprilTag file; ignoring.")
+        return None
+    if not np.isfinite(value) or value <= 0:
+        LOG.warning("Invalid cm_per_colmap_unit=%s; ignoring.", value)
+        return None
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -223,17 +251,28 @@ def save_plot(
     tags: list[dict] | None,
     plane: dict | None,
     rebase: RebaseFrame | None,
+    scale_cm: float | None,
     output: Path,
     show: bool = False,
 ) -> None:
     import matplotlib.pyplot as plt
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
+    # cm-per-COLMAP-unit; 1.0 keeps COLMAP units when no scale is available.
+    scale = scale_cm if scale_cm is not None else 1.0
+    units = UNITS_CM if scale_cm is not None else UNITS_COLMAP
+
     def xf_point(p):
-        return rebase.point(p) if rebase is not None else np.asarray(p, dtype=float)
+        v = np.asarray(p, dtype=float)
+        if rebase is not None:
+            v = rebase.point(v)
+        return v * scale
 
     def xf_vec(v):
-        return rebase.vector(v) if rebase is not None else np.asarray(v, dtype=float)
+        v = np.asarray(v, dtype=float)
+        if rebase is not None:
+            v = rebase.vector(v)
+        return v  # direction only; magnitude set by caller
 
     centers = np.stack([xf_point(c) for c in camera_centers])
     forwards = np.stack([xf_vec(f) for f in camera_forwards])
@@ -259,7 +298,6 @@ def save_plot(
             d_old = np.asarray(tp["direction"], dtype=float).reshape(3)
             d_old = d_old / np.linalg.norm(d_old)
 
-            # Prefer the intersection reported by tf-match-toothpicks.
             inter_old = tp.get("plane_intersection")
             if inter_old is not None:
                 anchor_old = np.asarray(inter_old, dtype=float).reshape(3)
@@ -467,7 +505,7 @@ def save_plot(
         if nearest.size:
             median_spacing = float(np.median(nearest))
             spacing_text = (
-                f"Median nearest-camera spacing: {median_spacing:.4g} scene units"
+                f"Median nearest-camera spacing: {median_spacing:.4g} {units}"
             )
 
     # -- Bounds --------------------------------------------------------
@@ -486,11 +524,16 @@ def save_plot(
         f"Toothpicks: {n_toothpicks} ({n_bases} with plane bases)",
         f"AprilTags: {len(tags) if tags else 0}",
     ]
+    if scale_cm is not None:
+        info_lines.append(f"Scale: {scale_cm:.4g} cm per COLMAP unit")
     if plane is not None:
-        info_lines.append(
-            f"Plane fit: {plane['n_points']} tags, "
-            f"rms={plane['rms_distance']:.4g} COLMAP units"
+        rms_colmap = float(plane["rms_distance"])
+        rms_text = (
+            f"rms={rms_colmap * scale:.4g} {units}"
+            if scale_cm is not None
+            else f"rms={rms_colmap:.4g} {units}"
         )
+        info_lines.append(f"Plane fit: {plane['n_points']} tags, {rms_text}")
     info_lines.append(spacing_text)
     info_lines.append(
         "Frame: plane = z=0, cameras on +z."
@@ -498,9 +541,9 @@ def save_plot(
         else "Frame: original COLMAP world (no plane available)."
     )
 
-    ax.set_xlabel("X (scene units)")
-    ax.set_ylabel("Y (scene units)")
-    ax.set_zlabel("Z (scene units)")
+    ax.set_xlabel(f"X ({units})")
+    ax.set_ylabel(f"Y ({units})")
+    ax.set_zlabel(f"Z ({units})")
     ax.set_title("Combined 3D estimation: cameras, toothpicks, tags, plane")
     ax.text2D(
         0.02,
@@ -562,14 +605,25 @@ def main() -> None:
     toothpicks = load_toothpicks(toothpicks_dir)
     apriltags = load_apriltags(apriltags_dir)
     tags = plane = None
+    scale_data = None
     if apriltags is not None:
-        tags, plane = apriltags
+        tags, plane, scale_data = apriltags
 
     if toothpicks is None and tags is None:
         raise RuntimeError(
             "Neither toothpick nor AprilTag results were found. Run "
             "tf-match-toothpicks and/or tf-triangulate-apriltags first."
         )
+
+    scale_cm = _extract_scale_cm(scale_data)
+    if scale_cm is None:
+        LOG.warning(
+            "No usable scale in %s; plotting in COLMAP units. Run "
+            "tf-triangulate-apriltags with --tag-size-cm to enable cm output.",
+            (apriltags_dir / APRILTAG_FILENAME).resolve(),
+        )
+    else:
+        LOG.info("Using scale %.4g cm per COLMAP unit (plot in cm).", scale_cm)
 
     rebase = compute_rebase(plane, camera_centers) if plane is not None else None
     if rebase is not None:
@@ -585,6 +639,7 @@ def main() -> None:
         tags,
         plane,
         rebase,
+        scale_cm,
         plot_output,
         args.show_figure,
     )
