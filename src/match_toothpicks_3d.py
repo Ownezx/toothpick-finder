@@ -11,7 +11,10 @@ If the AprilTag plane result is available (default: tf_apriltag_position/
 apriltag_3d.json), each toothpick's intersection with that plane is also
 computed and reported as the physical "base" of the toothpick.
 
-Results are written to JSON; use tf-show-estimation for the combined 3D plot.
+Matching parameters (toothpick_min_views, pixel_tolerance,
+toothpick_max_hypotheses) come from calibration.json in the detections
+directory (created with defaults on first run). Results are written to JSON;
+use tf-show-estimation for the combined 3D plot.
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ import numpy as np
 import pycolmap
 from scipy.linalg import lstsq as sp_lstsq
 from scipy.linalg import svd as sp_svd
+
+from config import DetectConfig, load_calibration
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -56,11 +61,6 @@ LINE_MIN_OFFSET = 0.1
 LINE_OFFSET_FRACTION = 0.1
 LINE_SAMPLE_FRACTION = 0.25
 LINE_SAMPLE_MIN = 0.01
-
-# Matching defaults
-DEFAULT_PIXEL_TOL = 8.0
-DEFAULT_MIN_VIEWS = 2
-DEFAULT_MAX_HYPOTHESES = 50_000
 
 # Diagnostic example caps
 MAX_PROBLEM_EXAMPLES = 10
@@ -627,9 +627,9 @@ def _fit_line(obs_indices: list[int], observations: list[Observation]):
 
 def match_lines(
     observations: list[Observation],
-    pixel_tol: float = DEFAULT_PIXEL_TOL,
-    min_views: int = DEFAULT_MIN_VIEWS,
-    max_hypotheses: int = DEFAULT_MAX_HYPOTHESES,
+    pixel_tol: float,
+    min_views: int,
+    max_hypotheses: int,
 ):
     if not observations:
         return []
@@ -711,7 +711,13 @@ def match_lines(
     return results
 
 
-def main():
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def match_toothpicks_cli():
+    """Parse CLI arguments and delegate to run_matching with plain values."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--project-dir", default="colmap_project")
     parser.add_argument("-d", "--detections-dir", default="tfd_toothpick_output")
@@ -725,27 +731,40 @@ def main():
             "If missing, toothpick-plane intersections are omitted."
         ),
     )
-    parser.add_argument(
-        "--pixel-tolerance",
-        type=float,
-        default=DEFAULT_PIXEL_TOL,
-        help="Maximum endpoint distance from projected 3D line, in pixels.",
-    )
-    parser.add_argument(
-        "--min-views",
-        type=int,
-        default=DEFAULT_MIN_VIEWS,
-        help="Minimum distinct images required to accept a 3D line.",
-    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-    project = Path(args.project_dir)
-    detections = Path(args.detections_dir)
-    plane_dir = Path(args.plane_dir)
-    output = Path(args.output_dir)
+    run_matching(
+        Path(args.project_dir),
+        Path(args.detections_dir),
+        Path(args.plane_dir),
+        Path(args.output_dir),
+    )
+
+
+def run_matching(
+    project: Path,
+    detections: Path,
+    plane_dir: Path,
+    output: Path,
+):
+    """Run toothpick line matching and plane-intersection computation.
+
+    This is the entry point for callers that are not using the CLI.
+    Configuration is loaded from calibration.json inside the detections
+    directory (created with defaults on first run).
+    """
     output.mkdir(parents=True, exist_ok=True)
+
+    config: DetectConfig = load_calibration(detections, True)
+    LOG.info(
+        "Matching config: toothpick_min_views=%d, pixel_tolerance=%.3g px, "
+        "toothpick_max_hypotheses=%d",
+        config.toothpick_min_views,
+        config.pixel_tolerance,
+        config.toothpick_max_hypotheses,
+    )
 
     # Load AprilTag plane first so intersections can be reported alongside lines.
     plane_data = load_plane(plane_dir)
@@ -767,7 +786,12 @@ def main():
         len(camera_centers),
     )
 
-    results = match_lines(observations, args.pixel_tolerance, args.min_views)
+    results = match_lines(
+        observations,
+        config.pixel_tolerance,
+        config.toothpick_min_views,
+        config.toothpick_max_hypotheses,
+    )
 
     serializable = []
     n_intersections = 0
@@ -825,4 +849,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    match_toothpicks_cli()

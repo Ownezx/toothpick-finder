@@ -7,7 +7,7 @@ import json
 import logging
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 
 import numpy as np
 
@@ -66,15 +66,31 @@ class DetectConfig:
     """Maximum endpoint-to-line distance (pixels) for two lines to be
     considered duplicates."""
 
-    min_views: int = 2
-    """Minimum number of camera views required to triangulate a tag corner."""
+    # --- AprilTag 3D triangulation ---
+    tag_min_views: int = 2
+    """Minimum number of camera views required to triangulate an AprilTag
+    corner."""
 
     rms_tolerance: float = 8.0
-    """Maximum corner reprojection RMS (pixels) before dropping a view."""
+    """Maximum corner reprojection RMS (pixels) before dropping a view
+    during AprilTag triangulation."""
 
     tag_size_cm: float = 4.0
     """Known physical AprilTag side length (cm). Used to recover the absolute
     scale of the COLMAP reconstruction (cm per COLMAP unit)."""
+
+    # --- Toothpick 3D line matching ---
+    toothpick_min_views: int = 2
+    """Minimum number of distinct camera views required to accept a matched
+    3D toothpick line."""
+
+    pixel_tolerance: float = 8.0
+    """Maximum endpoint-to-line distance (pixels) when matching 2D toothpick
+    detections across views."""
+
+    toothpick_max_hypotheses: int = 50_000
+    """Upper bound on the number of observation pairs tested as 3D line
+    hypotheses; caps runtime for large detection sets."""
 
 
 DEFAULT_CONFIG = DetectConfig()
@@ -95,9 +111,13 @@ def _validate_and_merge(data: dict[str, Any]) -> DetectConfig:
 
     validated: dict[str, Any] = {}
 
+    # Resolve string annotations produced by `from __future__ import annotations`
+    # back to actual types (int, float, tuple[int, int, int], ...).
+    resolved_types = get_type_hints(DetectConfig)
+
     for field in fields(DetectConfig):
         value = merged[field.name]
-        expected = field.type
+        expected = resolved_types[field.name]
 
         # Handle tuple fields stored as JSON lists.
         if expected == tuple[int, int, int]:
