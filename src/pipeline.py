@@ -137,7 +137,7 @@ def run_pipeline(
         run_toothpick_detection(
             images,
             toothpick_detections,
-            debug=debug,
+            debug=False,
             export=debug,
             show=False,
             config=config,
