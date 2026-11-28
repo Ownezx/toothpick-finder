@@ -92,6 +92,15 @@ class DetectConfig:
     """Upper bound on the number of observation pairs tested as 3D line
     hypotheses; caps runtime for large detection sets."""
 
+    toothpick_min_image_overlap_percent: float = 10.0
+    """Minimum percentage of the smaller image's triangulated COLMAP 3D points
+    that must also be observed in the other image for the image pair to be
+    considered. Set to 0 to disable the percentage condition."""
+
+    toothpick_min_shared_points: int = 20
+    """Minimum number of shared triangulated COLMAP 3D points required between
+    an image pair before testing toothpick observations from that pair."""
+
     # --- 3D plot display ---
     toothpick_length_cm: float = 10.0
     """Physical length drawn for each toothpick in the combined 3D plot (cm).
@@ -142,6 +151,16 @@ def _validate_and_merge(data: dict[str, Any]) -> DetectConfig:
 
         else:
             raise ValueError(f"Unhandled config field type for {field.name!r}")
+
+        if (
+            field.name == "toothpick_min_image_overlap_percent"
+            and not 0.0 <= value <= 100.0
+        ):
+            raise ValueError(
+                "'toothpick_min_image_overlap_percent' must be between 0 and 100."
+            )
+        if field.name == "toothpick_min_shared_points" and value < 1:
+            raise ValueError("'toothpick_min_shared_points' must be at least 1.")
 
         validated[field.name] = value
 

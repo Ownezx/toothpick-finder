@@ -11,10 +11,11 @@ If the AprilTag plane result is available (default: tf_apriltag_position/
 apriltag_3d.json), each toothpick's intersection with that plane is also
 computed and reported as the physical "base" of the toothpick.
 
-Matching parameters (toothpick_min_views, pixel_tolerance,
-toothpick_max_hypotheses) come from calibration.json in the detections
-directory (created with defaults on first run). Results are written to JSON;
-use tf-show-estimation for the combined 3D plot.
+Matching parameters come from calibration.json in the detections directory
+(created with defaults on first run). Candidate image pairs are prefiltered by
+their shared triangulated COLMAP 3D points before toothpick-line hypotheses are
+generated. Results are written to JSON; use tf-show-estimation for the
+combined 3D plot.
 """
 
 from __future__ import annotations
@@ -22,7 +23,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -202,9 +205,65 @@ def line_plane_intersection(
     return point + t * direction, t
 
 
+def _find_candidate_image_pairs(
+    reconstruction: pycolmap.Reconstruction,
+    min_overlap_percent: float,
+    min_shared_points: int,
+) -> dict[tuple[str, str], tuple[int, float]]:
+    """Find pairs sharing enough triangulated COLMAP 3D points.
+
+    The overlap percentage is shared 3D points divided by the smaller of the
+    two images' triangulated 3D-point counts (the overlap coefficient).
+    """
+    image_names = {
+        int(image_id): image.name for image_id, image in reconstruction.images.items()
+    }
+
+    points_per_image: Counter[int] = Counter()
+    shared_points_per_pair: Counter[tuple[int, int]] = Counter()
+
+    # Each 3D track contributes one point to each image in which it is seen.
+    # Enumerating only co-observations avoids testing image pairs with no
+    # reconstructed scene overlap.
+    for point3d in reconstruction.points3D.values():
+        tracked_image_ids = sorted(
+            {
+                int(element.image_id)
+                for element in point3d.track.elements
+                if int(element.image_id) in image_names
+            }
+        )
+        points_per_image.update(tracked_image_ids)
+        shared_points_per_pair.update(combinations(tracked_image_ids, 2))
+
+    candidate_pairs: dict[tuple[str, str], tuple[int, float]] = {}
+    for (image_id_a, image_id_b), shared_count in shared_points_per_pair.items():
+        smaller_image_count = min(
+            points_per_image[image_id_a], points_per_image[image_id_b]
+        )
+        if smaller_image_count == 0 or shared_count < min_shared_points:
+            continue
+
+        overlap_percent = 100.0 * shared_count / smaller_image_count
+        if overlap_percent < min_overlap_percent:
+            continue
+
+        pair_key = tuple(sorted((image_names[image_id_a], image_names[image_id_b])))
+        candidate_pairs[pair_key] = (int(shared_count), float(overlap_percent))
+
+    return candidate_pairs
+
+
 def load_observations(
-    project: Path, detections_dir: Path
-) -> tuple[list[Observation], np.ndarray]:
+    project: Path,
+    detections_dir: Path,
+    min_image_overlap_percent: float = 5.0,
+    min_shared_points: int = 20,
+) -> tuple[
+    list[Observation],
+    np.ndarray,
+    dict[tuple[str, str], tuple[int, float]],
+]:
 
     if not detections_dir.is_dir():
         raise FileNotFoundError(
@@ -214,6 +273,25 @@ def load_observations(
     model_path = find_model_path(project)
     LOG.info("Loading COLMAP model: %s", model_path.resolve())
     reconstruction = pycolmap.Reconstruction(str(model_path))
+
+    candidate_image_pairs = _find_candidate_image_pairs(
+        reconstruction,
+        min_overlap_percent=min_image_overlap_percent,
+        min_shared_points=min_shared_points,
+    )
+    LOG.info(
+        "COLMAP overlap filter kept %d image pairs (minimum %.1f%% overlap "
+        "and %d shared 3D points)",
+        len(candidate_image_pairs),
+        min_image_overlap_percent,
+        min_shared_points,
+    )
+    if not candidate_image_pairs:
+        LOG.warning(
+            "No image pairs passed the COLMAP overlap filter. Lower "
+            "toothpick_min_image_overlap_percent or toothpick_min_shared_points "
+            "in calibration.json if this is too restrictive."
+        )
 
     observations: list[Observation] = []
     camera_centers: list[np.ndarray] = []
@@ -407,7 +485,7 @@ def load_observations(
     if len(camera_centers) == 0:
         raise RuntimeError("No camera centres were loaded despite usable observations.")
 
-    return observations, np.asarray(camera_centers)
+    return observations, np.asarray(camera_centers), candidate_image_pairs
 
 
 def _camera_model_name(camera) -> str:
@@ -481,6 +559,29 @@ def _prepare_observations(observations: list[Observation]) -> PreparedObservatio
         cx=cx,
         cy=cy,
         n=n,
+    )
+
+
+def _subset_prepared_observations(
+    prep: PreparedObservations,
+    indices: np.ndarray,
+) -> PreparedObservations:
+    """Return the prepared arrays for a selected subset of observations."""
+    indices = np.asarray(indices, dtype=np.int64)
+    return PreparedObservations(
+        R_all=prep.R_all[indices],
+        t_all=prep.t_all[indices],
+        p0_all=prep.p0_all[indices],
+        p1_all=prep.p1_all[indices],
+        image_ids=prep.image_ids[indices],
+        image_names=prep.image_names,
+        cameras=[prep.cameras[int(i)] for i in indices],
+        pinhole_ok=prep.pinhole_ok,
+        fx=None if prep.fx is None else prep.fx[indices],
+        fy=None if prep.fy is None else prep.fy[indices],
+        cx=None if prep.cx is None else prep.cx[indices],
+        cy=None if prep.cy is None else prep.cy[indices],
+        n=len(indices),
     )
 
 
@@ -608,11 +709,60 @@ def _fit_line(obs_indices: list[int], observations: list[Observation]):
     return point, direction
 
 
+def _build_observation_pairs(
+    observations: list[Observation],
+    max_hypotheses: int,
+    image_pair_overlaps: dict[tuple[str, str], tuple[int, float]] | None,
+) -> tuple[list[tuple[int, int]], int]:
+    """Build segment pairs only across eligible image pairs.
+
+    ``image_pair_overlaps`` maps sorted image-name pairs to
+    ``(shared_3d_point_count, overlap_percent)``. When None, all image pairs
+    are considered for backwards compatibility with direct callers.
+    """
+    observations_by_image: dict[str, list[int]] = defaultdict(list)
+    for observation_index, observation in enumerate(observations):
+        observations_by_image[observation.image_name].append(observation_index)
+
+    if image_pair_overlaps is None:
+        ordered_image_pairs = (
+            (name_a, name_b)
+            for name_a, name_b in combinations(sorted(observations_by_image), 2)
+        )
+    else:
+        ordered_image_pairs = (
+            pair
+            for pair, _metrics in sorted(
+                image_pair_overlaps.items(),
+                key=lambda item: (item[1][1], item[1][0]),
+                reverse=True,
+            )
+        )
+
+    pairs: list[tuple[int, int]] = []
+    used_image_pairs = 0
+    for image_name_a, image_name_b in ordered_image_pairs:
+        indices_a = observations_by_image.get(image_name_a, [])
+        indices_b = observations_by_image.get(image_name_b, [])
+        if not indices_a or not indices_b:
+            continue
+
+        used_image_pairs += 1
+        for index_a in indices_a:
+            for index_b in indices_b:
+                pairs.append((index_a, index_b))
+                if len(pairs) >= max_hypotheses:
+                    return pairs, used_image_pairs
+
+    return pairs, used_image_pairs
+
+
 def match_lines(
     observations: list[Observation],
     pixel_tol: float,
     min_views: int,
     max_hypotheses: int,
+    image_pair_overlaps: dict[tuple[str, str], tuple[int, float]] | None = None,
 ):
     if not observations:
         return []
@@ -624,28 +774,64 @@ def match_lines(
             "to per-observation pycolmap calls (slower)."
         )
 
-    pairs = []
-    for i in range(len(observations)):
-        for j in range(i + 1, len(observations)):
-            if observations[i].image_name == observations[j].image_name:
-                continue
-            pairs.append((i, j))
-            if len(pairs) >= max_hypotheses:
-                break
-        if len(pairs) >= max_hypotheses:
-            break
+    pairs, used_image_pairs = _build_observation_pairs(
+        observations,
+        max_hypotheses,
+        image_pair_overlaps,
+    )
+    LOG.info(
+        "Generating 3D line hypotheses from %d segment pairs across %d "
+        "eligible image pairs",
+        len(pairs),
+        used_image_pairs,
+    )
 
-    LOG.info("Generating 3D line hypotheses from %d observation pairs", len(pairs))
+    # For each seed image pair, initially score hypotheses only in the two
+    # source images and in images that overlap either source image in COLMAP.
+    # The final line refinement below still evaluates against every image.
+    observations_by_image: dict[str, list[int]] = defaultdict(list)
+    for observation_index, observation in enumerate(observations):
+        observations_by_image[observation.image_name].append(observation_index)
+
+    overlap_neighbors: dict[str, set[str]] = defaultdict(set)
+    if image_pair_overlaps is not None:
+        for name_a, name_b in image_pair_overlaps:
+            overlap_neighbors[name_a].add(name_b)
+            overlap_neighbors[name_b].add(name_a)
 
     hypotheses: list[Hypothesis] = []
+    active_pair: tuple[str, str] | None = None
+    active_indices = np.arange(prep.n, dtype=np.int64)
+    active_prep = prep
+
     for i, j in pairs:
         candidate = _intersection_of_planes(observations[i], observations[j])
         if candidate is None:
             continue
         point, direction = candidate
 
-        errors = _batch_line_errors(prep, point, direction, pixel_tol)
-        inliers = _best_per_image(errors, prep.image_ids)
+        if image_pair_overlaps is not None:
+            source_pair = tuple(
+                sorted((observations[i].image_name, observations[j].image_name))
+            )
+            if source_pair != active_pair:
+                support_names = (
+                    {source_pair[0], source_pair[1]}
+                    | overlap_neighbors[source_pair[0]]
+                    | overlap_neighbors[source_pair[1]]
+                )
+                selected_indices = sorted(
+                    observation_index
+                    for image_name in support_names
+                    for observation_index in observations_by_image.get(image_name, [])
+                )
+                active_indices = np.asarray(selected_indices, dtype=np.int64)
+                active_prep = _subset_prepared_observations(prep, active_indices)
+                active_pair = source_pair
+
+        errors = _batch_line_errors(active_prep, point, direction, pixel_tol)
+        local_inliers = _best_per_image(errors, active_prep.image_ids)
+        inliers = active_indices[np.asarray(local_inliers, dtype=np.int64)].tolist()
         if len(inliers) >= min_views:
             hypotheses.append(
                 Hypothesis(point, direction, inliers, float(len(inliers)))
@@ -714,12 +900,41 @@ def match_toothpicks_cli():
             "If missing, toothpick-plane intersections are omitted."
         ),
     )
+    parser.add_argument(
+        "--min-image-overlap",
+        type=float,
+        default=None,
+        metavar="PERCENT",
+        help=(
+            "Minimum shared COLMAP 3D points as a percentage of the smaller "
+            "image's triangulated points (default: calibration.json)."
+        ),
+    )
+    parser.add_argument(
+        "--min-shared-points",
+        type=int,
+        default=None,
+        metavar="COUNT",
+        help=(
+            "Minimum number of shared triangulated COLMAP 3D points per image "
+            "pair (default: calibration.json)."
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
     detections = Path(args.detections_dir)
     config = load_calibration(detections, create_if_missing=True)
+    if args.min_image_overlap is not None:
+        if not 0.0 <= args.min_image_overlap <= 100.0:
+            parser.error("--min-image-overlap must be between 0 and 100")
+        config.toothpick_min_image_overlap_percent = args.min_image_overlap
+    if args.min_shared_points is not None:
+        if args.min_shared_points < 1:
+            parser.error("--min-shared-points must be at least 1")
+        config.toothpick_min_shared_points = args.min_shared_points
+
     run_matching(
         Path(args.project_dir),
         detections,
@@ -745,10 +960,13 @@ def run_matching(
 
     LOG.info(
         "Matching config: toothpick_min_views=%d, pixel_tolerance=%.3g px, "
-        "toothpick_max_hypotheses=%d",
+        "toothpick_max_hypotheses=%d, min_image_overlap=%.1f%%, "
+        "min_shared_points=%d",
         config.toothpick_min_views,
         config.pixel_tolerance,
         config.toothpick_max_hypotheses,
+        config.toothpick_min_image_overlap_percent,
+        config.toothpick_min_shared_points,
     )
 
     # Load AprilTag plane first so intersections can be reported alongside lines.
@@ -764,11 +982,18 @@ def run_matching(
         plane_source = str((plane_dir / APRILTAG_PLANE_FILENAME).resolve())
         LOG.info("Loaded AprilTag plane for toothpick-plane intersection.")
 
-    observations, camera_centers = load_observations(project, detections)
+    observations, camera_centers, image_pair_overlaps = load_observations(
+        project,
+        detections,
+        min_image_overlap_percent=config.toothpick_min_image_overlap_percent,
+        min_shared_points=config.toothpick_min_shared_points,
+    )
     LOG.info(
-        "Loaded %d 2D segments from COLMAP-registered images (%d cameras)",
+        "Loaded %d 2D segments from COLMAP-registered images (%d cameras); "
+        "%d image pairs passed the overlap filter",
         len(observations),
         len(camera_centers),
+        len(image_pair_overlaps),
     )
 
     results = match_lines(
@@ -776,6 +1001,7 @@ def run_matching(
         config.pixel_tolerance,
         config.toothpick_min_views,
         config.toothpick_max_hypotheses,
+        image_pair_overlaps=image_pair_overlaps,
     )
 
     serializable = []
@@ -819,6 +1045,16 @@ def run_matching(
                 "coordinate_frame": "COLMAP world",
                 "line_type": "infinite",
                 "plane_source": plane_source,
+                "matching_filter": {
+                    "min_image_overlap_percent": (
+                        config.toothpick_min_image_overlap_percent
+                    ),
+                    "min_shared_points": config.toothpick_min_shared_points,
+                    "overlap_definition": (
+                        "shared triangulated COLMAP 3D points divided by the "
+                        "smaller image's triangulated 3D-point count"
+                    ),
+                },
                 "lines": serializable,
             },
             indent=2,
@@ -831,3 +1067,7 @@ def run_matching(
         n_intersections,
         output.resolve(),
     )
+
+
+if __name__ == "__main__":
+    match_toothpicks_cli()
