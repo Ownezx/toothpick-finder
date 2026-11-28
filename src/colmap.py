@@ -7,8 +7,9 @@ from typing import cast
 
 import pycolmap
 
-from config import load_calibration
+from config import DetectConfig, load_calibration
 from detect_apriltag import detect_apriltag
+from utils import iter_image_files
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -74,7 +75,8 @@ def colmap_cli() -> None:
         run_incremental_mapping(Path(args.project_dir))
         return
     elif args.action == "InsertApril":
-        insert_april_tag_in_db(project_dir)
+        config = load_calibration(project_dir / IMAGE_DIR, create_if_missing=True)
+        insert_april_tag_in_db(project_dir, config)
         return
 
     parser.print_help()
@@ -98,11 +100,11 @@ def initialize_colmap_project(
     database_path = project_dir / DATABASE
 
     # Create directory structure
-    project_dir.mkdir(parents=True)
-    sparse_dir.mkdir()
-    image_path.mkdir()
+    project_dir.mkdir(parents=True, exist_ok=True)
+    sparse_dir.mkdir(parents=True, exist_ok=True)
+    image_path.mkdir(parents=True, exist_ok=True)
 
-    project_file = Path(project_dir) / "project.ini"
+    project_file = sparse_dir / "project.ini"
     _ = project_file.write_text(
         f"""
 database_path={database_path.resolve()}
@@ -119,8 +121,11 @@ def run_incremental_mapping(project_dir: Path):
     image_path = project_dir / IMAGE_DIR
     database_path = project_dir / DATABASE
 
-    if image_path.is_dir() and not any(image_path.iterdir()):
-        raise FileNotFoundError("No images were found in the image directory")
+    image_files = iter_image_files(image_path)
+    if not image_files:
+        raise FileNotFoundError(
+            f"No supported images were found in the image directory: {image_path}"
+        )
 
     pycolmap.extract_features(
         database_path=str(database_path),
@@ -138,19 +143,17 @@ def run_incremental_mapping(project_dir: Path):
     )
 
 
-def insert_april_tag_in_db(project_folder: Path):
+def insert_april_tag_in_db(project_folder: Path, config: DetectConfig):
 
     if not (project_folder / APRIL_TAG_FOLDER).exists():
         logger.info("Extracted data not fond, extracting apriltags from images.")
         (project_folder / APRIL_TAG_FOLDER).mkdir()
-        for image in list((project_folder / IMAGE_DIR).glob("*.jpg")) + list(
-            (project_folder / IMAGE_DIR).glob("*.jpeg")
-        ):
+        for image in iter_image_files(project_folder / IMAGE_DIR):
             _ = detect_apriltag(
                 image,
                 project_folder / APRIL_TAG_FOLDER,
                 False,
-                load_calibration(project_folder / IMAGE_DIR, True),
+                config,
             )
 
     logger.info("Loading april tag.")

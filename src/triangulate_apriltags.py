@@ -167,7 +167,7 @@ def load_observations(
         camera: object | None = None
         R: np.ndarray | None = None
         t: np.ndarray | None = None
-        pose_error: BaseException | None = None
+        pose_error: Exception | None = None
         try:
             camera = reconstruction.cameras[image.camera_id]
             world_to_cam = image.cam_from_world()
@@ -528,16 +528,17 @@ def triangulate_apriltags_cli() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    run_triangulation(
-        Path(args.project_dir), Path(args.detections_dir), Path(args.output_dir)
-    )
+    detections = Path(args.detections_dir)
+    config = load_calibration(detections, create_if_missing=True)
+    run_triangulation(Path(args.project_dir), detections, Path(args.output_dir), config)
 
 
-def run_triangulation(project: Path, detections: Path, output: Path) -> None:
+def run_triangulation(
+    project: Path, detections: Path, output: Path, config: DetectConfig
+) -> None:
     """AprilTag 3D triangulation + plane fit + scale estimation (non-CLI entry)."""
     output.mkdir(parents=True, exist_ok=True)
 
-    config: DetectConfig = load_calibration(detections, True)
     LOG.info(
         "Config: tag_min_views=%d, rms_tolerance=%.3g px, tag_size_cm=%.3g cm",
         config.tag_min_views,

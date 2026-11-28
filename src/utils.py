@@ -8,6 +8,7 @@ LOG = logging.getLogger("utils")
 
 
 COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
+IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"})
 
 # Exceptions raised by pycolmap's C++ bindings and numpy for bad inputs.
 PYCOLMAP_ERRORS = (ValueError, RuntimeError, TypeError, AttributeError)
@@ -92,6 +93,20 @@ def validate_arguments(launch_arguments: CommonNamespace):
             raise FileExistsError(
                 "Output folder already exists, if you want to delete folder on launch use -f"
             )
+
+
+def iter_image_files(directory: Path) -> list[Path]:
+    """Return supported image files in stable filename order."""
+    if not directory.is_dir():
+        return []
+    return sorted(
+        (
+            path
+            for path in directory.iterdir()
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+        ),
+        key=lambda path: path.name.casefold(),
+    )
 
 
 def find_model_path(project: Path) -> Path:

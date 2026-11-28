@@ -11,7 +11,12 @@ import numpy as np
 from numpy.typing import NDArray
 
 from config import DetectConfig, load_calibration
-from utils import CommonNamespace, add_common_arguments, validate_arguments
+from utils import (
+    CommonNamespace,
+    add_common_arguments,
+    iter_image_files,
+    validate_arguments,
+)
 
 
 @dataclass
@@ -42,12 +47,17 @@ def detect_toothpick_cli():
     launch_arguments = cast(ToothpickNamespace, cast(object, launch_arguments))
     validate_arguments(launch_arguments)
 
+    input_path = Path(launch_arguments.input)
+    config_dir = input_path if input_path.is_dir() else input_path.parent
+    config = load_calibration(config_dir, create_if_missing=True)
+
     run_detection(
-        Path(launch_arguments.input),
+        input_path,
         Path(launch_arguments.output),
         launch_arguments.debug,
         launch_arguments.export_image,
         launch_arguments.show_images,
+        config,
     )
 
 
@@ -57,6 +67,7 @@ def run_detection(
     debug: bool,
     export: bool,
     show: bool,
+    config: DetectConfig,
 ) -> None:
     """Run toothpick detection over a single image or a directory of images.
 
@@ -65,7 +76,6 @@ def run_detection(
     logger.info(f"Staring program with input {input_path}")
 
     if not input_path.is_dir():
-        config = load_calibration(input_path.parent, True)
         handle_image(
             str(input_path),
             str(output_path),
@@ -76,8 +86,7 @@ def run_detection(
         )
         return
 
-    config = load_calibration(input_path, True)
-    for image in list(input_path.glob("*.jpg")) + list(input_path.glob("*.jpeg")):
+    for image in iter_image_files(input_path):
         logger.info(f"Handling image {image}.")
         handle_image(
             str(image),

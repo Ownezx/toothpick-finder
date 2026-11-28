@@ -30,7 +30,7 @@ import pycolmap
 from scipy.spatial import cKDTree  # pyright: ignore[reportAttributeAccessIssue]
 
 from config import DetectConfig, load_calibration
-from utils import find_model_path
+from utils import PYCOLMAP_ERRORS, find_model_path
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -122,7 +122,7 @@ def load_cameras(project: Path) -> tuple[np.ndarray, np.ndarray]:
             if np.all(np.isfinite(center)) and np.all(np.isfinite(forward)):
                 centers.append(center)
                 forwards.append(forward)
-        except Exception as exc:
+        except (KeyError, *PYCOLMAP_ERRORS, np.linalg.LinAlgError) as exc:
             LOG.warning("Skipping %s: %s", image.name, exc)
 
     if not centers:
@@ -160,7 +160,7 @@ def _extract_scale_cm(scale_data: dict | None) -> float | None:
         return None
     try:
         value = float(value)
-    except TypeError, ValueError:
+    except TypeError, ValueError, OverflowError:
         LOG.warning("Non-numeric cm_per_colmap_unit in AprilTag file; ignoring.")
         return None
     if not np.isfinite(value) or value <= 0:
@@ -592,13 +592,21 @@ def show_estimation_cli() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
+    config_dir = Path(args.config_dir)
+    try:
+        config = load_calibration(config_dir, create_if_missing=False)
+        LOG.info("Loaded config from %s", config_dir.resolve())
+    except FileNotFoundError:
+        config = DetectConfig()
+        LOG.info("No calibration.json at %s; using defaults.", config_dir.resolve())
+
     run_show(
         Path(args.project_dir),
         Path(args.toothpicks_dir),
         Path(args.apriltags_dir),
-        Path(args.config_dir),
         Path(args.output_dir),
         args.show_figure,
+        config,
     )
 
 
@@ -606,27 +614,16 @@ def run_show(
     project: Path,
     toothpicks_dir: Path,
     apriltags_dir: Path,
-    config_dir: Path,
     output: Path,
     show: bool,
+    config: DetectConfig,
 ) -> None:
     """Build the combined 3D estimation plot.
 
-    This is the entry point for callers that are not using the CLI.
-    Configuration is loaded from calibration.json in `config_dir` when
-    present; otherwise defaults are used.
+    This is the entry point for callers that are not using the CLI. The
+    caller loads calibration once and passes the settings object here.
     """
     output.mkdir(parents=True, exist_ok=True)
-
-    try:
-        config: DetectConfig = load_calibration(config_dir, create_if_missing=False)
-        LOG.info("Loaded config from %s", (config_dir).resolve())
-    except FileNotFoundError:
-        config = DetectConfig()
-        LOG.info(
-            "No calibration.json at %s; using defaults.",
-            (config_dir).resolve(),
-        )
 
     LOG.info("Display config: toothpick_length_cm=%.3g cm", config.toothpick_length_cm)
 

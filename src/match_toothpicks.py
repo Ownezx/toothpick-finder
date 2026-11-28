@@ -31,7 +31,7 @@ from scipy.linalg import lstsq as sp_lstsq
 from scipy.linalg import svd as sp_svd
 
 from config import DetectConfig, load_calibration
-from utils import find_model_path
+from utils import PYCOLMAP_ERRORS, find_model_path
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -235,7 +235,11 @@ def load_observations(
         counts["registered_images"] += 1
         name = image.name
 
-        camera = R = t = center = pose_error = None
+        camera: object | None = None
+        R: np.ndarray | None = None
+        t: np.ndarray | None = None
+        center: np.ndarray | None = None
+        pose_error: Exception | None = None
         try:
             camera = reconstruction.cameras[image.camera_id]
             cam_from_world = image.cam_from_world()
@@ -254,7 +258,7 @@ def load_observations(
             if not np.all(np.isfinite(center)):
                 raise ValueError("Computed camera centre is non-finite")
             camera_centers.append(center)
-        except Exception as exc:
+        except (KeyError, *PYCOLMAP_ERRORS, np.linalg.LinAlgError) as exc:
             pose_error = exc
             if len(problem_examples) < MAX_PROBLEM_EXAMPLES:
                 problem_examples.append(
@@ -293,7 +297,15 @@ def load_observations(
             counts["empty_json"] += 1
             continue
 
-        if pose_error is not None:
+        # Explicitly narrow the nullable values populated while reading the pose.
+        # A failed pose must never leak into an Observation instance.
+        if (
+            pose_error is not None
+            or camera is None
+            or R is None
+            or t is None
+            or center is None
+        ):
             counts["invalid_rays"] += len(raw_lines)
             continue
 
@@ -324,7 +336,7 @@ def load_observations(
                 normal = _unit(np.cross(ray1_world, ray2_world))
                 if not np.all(np.isfinite(normal)):
                     raise ValueError("Interpretation plane normal is not finite")
-            except Exception as exc:
+            except (*PYCOLMAP_ERRORS, np.linalg.LinAlgError) as exc:
                 counts["invalid_rays"] += 1
                 if len(problem_examples) < MAX_PROBLEM_EXAMPLES:
                     problem_examples.append(
@@ -534,7 +546,7 @@ def _batch_line_errors(
                 try:
                     a_2d[k] = prep.cameras[k].img_from_cam(cam_a[k].tolist())
                     b_2d[k] = prep.cameras[k].img_from_cam(cam_b[k].tolist())
-                except Exception:
+                except (*PYCOLMAP_ERRORS, np.linalg.LinAlgError):
                     valid[k] = False
 
         v = b_2d - a_2d
@@ -706,11 +718,14 @@ def match_toothpicks_cli():
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
+    detections = Path(args.detections_dir)
+    config = load_calibration(detections, create_if_missing=True)
     run_matching(
         Path(args.project_dir),
-        Path(args.detections_dir),
+        detections,
         Path(args.plane_dir),
         Path(args.output_dir),
+        config,
     )
 
 
@@ -719,16 +734,15 @@ def run_matching(
     detections: Path,
     plane_dir: Path,
     output: Path,
+    config: DetectConfig,
 ):
     """Run toothpick line matching and plane-intersection computation.
 
-    This is the entry point for callers that are not using the CLI.
-    Configuration is loaded from calibration.json inside the detections
-    directory (created with defaults on first run).
+    This is the entry point for callers that are not using the CLI. The
+    caller loads calibration once and passes the same settings object here.
     """
     output.mkdir(parents=True, exist_ok=True)
 
-    config: DetectConfig = load_calibration(detections, True)
     LOG.info(
         "Matching config: toothpick_min_views=%d, pixel_tolerance=%.3g px, "
         "toothpick_max_hypotheses=%d",

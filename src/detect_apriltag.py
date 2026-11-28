@@ -9,7 +9,12 @@ import cv2
 import numpy as np
 
 from config import DetectConfig, load_calibration
-from utils import CommonNamespace, add_common_arguments, validate_arguments
+from utils import (
+    CommonNamespace,
+    add_common_arguments,
+    iter_image_files,
+    validate_arguments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,14 +36,21 @@ def detect_apriltag_cli():
     launch_arguments = cast(CommonNamespace, cast(object, launch_arguments))
     validate_arguments(launch_arguments)
 
+    input_path = Path(launch_arguments.input)
+    config_dir = input_path if input_path.is_dir() else input_path.parent
+    config = load_calibration(config_dir, create_if_missing=True)
+
     run_detection(
-        Path(launch_arguments.input),
+        input_path,
         Path(launch_arguments.output),
         launch_arguments.export_image,
+        config,
     )
 
 
-def run_detection(input_path: Path, output_path: Path, export: bool) -> None:
+def run_detection(
+    input_path: Path, output_path: Path, export: bool, config: DetectConfig
+) -> None:
     """Run AprilTag detection over a single image or a directory of images.
 
     This is the entry point for callers that are not using the CLI.
@@ -46,13 +58,11 @@ def run_detection(input_path: Path, output_path: Path, export: bool) -> None:
     logger.info(f"Staring program with input {input_path}")
 
     if not input_path.is_dir():
-        config = load_calibration(input_path.parent, True)
         detection = detect_apriltag(input_path, output_path, export, config)
         logger.debug(f"Detections : {detection}")
         return
 
-    config = load_calibration(input_path, True)
-    for image in list(input_path.glob("*.jpg")) + list(input_path.glob("*.jpeg")):
+    for image in iter_image_files(input_path):
         logger.info(f"Handling image {image}.")
         _ = detect_apriltag(image, output_path, export, config)
 
