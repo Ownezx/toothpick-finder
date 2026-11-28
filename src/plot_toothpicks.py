@@ -30,6 +30,7 @@ import pycolmap
 from scipy.spatial import cKDTree
 
 from config import DetectConfig, load_calibration
+from utils import find_model_path
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -102,35 +103,10 @@ class RebaseFrame:
         return self.R.T @ np.asarray(v, dtype=float)
 
 
-# ---------------------------------------------------------------------------
-# Loading
-# ---------------------------------------------------------------------------
-
-
-def _find_model_path(project: Path) -> Path:
-    sparse = project / "sparse"
-    if not sparse.is_dir():
-        raise FileNotFoundError(
-            f"COLMAP sparse directory does not exist: {sparse.resolve()}"
-        )
-    if any((sparse / n).is_file() for n in COLMAP_MODEL_FILES):
-        return sparse
-    valid = sorted(
-        (
-            p
-            for p in sparse.iterdir()
-            if p.is_dir() and any((p / n).is_file() for n in COLMAP_MODEL_FILES)
-        ),
-        key=lambda p: p.name,
-    )
-    if not valid:
-        raise FileNotFoundError(f"No COLMAP model found under {sparse.resolve()}.")
-    return valid[0]
-
-
+# Loading ---------------------------------------------------
 def load_cameras(project: Path) -> tuple[np.ndarray, np.ndarray]:
     """Return camera centres and forward unit vectors from COLMAP."""
-    model_path = _find_model_path(project)
+    model_path = find_model_path(project)
     LOG.info("Loading COLMAP model: %s", model_path.resolve())
     reconstruction = pycolmap.Reconstruction(str(model_path))
 
@@ -193,11 +169,7 @@ def _extract_scale_cm(scale_data: dict | None) -> float | None:
     return value
 
 
-# ---------------------------------------------------------------------------
-# Rebase
-# ---------------------------------------------------------------------------
-
-
+# Rebase -------------------------------------------------------
 def compute_rebase(plane: dict, camera_centers: np.ndarray) -> RebaseFrame:
     """Build a frame with the plane at z=0 and cameras on +z."""
     normal = np.asarray(plane["normal"], dtype=float)
@@ -245,11 +217,7 @@ def _compute_intersection_old(
     return point + t * direction
 
 
-# ---------------------------------------------------------------------------
-# Plot
-# ---------------------------------------------------------------------------
-
-
+# ---Plot-----------------------------------------------------------------------
 def save_plot(
     camera_centers: np.ndarray,
     camera_forwards: np.ndarray,
@@ -587,11 +555,7 @@ def save_plot(
     plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-
+# ----Entry point-----------------------------------------------------------------------
 def show_estimation_cli() -> None:
     """Parse CLI arguments and delegate to run_show with plain values."""
     parser = argparse.ArgumentParser(description=__doc__)
