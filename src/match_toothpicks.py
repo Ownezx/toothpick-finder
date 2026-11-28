@@ -30,6 +30,7 @@ from pathlib import Path
 
 import numpy as np
 import pycolmap
+from numba import njit, prange
 from scipy.linalg import lstsq as sp_lstsq
 from scipy.linalg import svd as sp_svd
 
@@ -106,6 +107,15 @@ class PreparedObservations:
     fy: np.ndarray | None
     cx: np.ndarray | None
     cy: np.ndarray | None
+    # Camera parameters stored once per image. The observation arrays above
+    # still have one row per segment; these avoid repeating camera projection
+    # work for every segment from the same image.
+    R_images: np.ndarray
+    t_images: np.ndarray
+    fx_images: np.ndarray | None
+    fy_images: np.ndarray | None
+    cx_images: np.ndarray | None
+    cy_images: np.ndarray | None
     n: int
 
 
@@ -511,6 +521,7 @@ def _prepare_observations(observations: list[Observation]) -> PreparedObservatio
     image_ids = np.empty(n, dtype=np.int64)
     image_names: list[str] = []
     name_to_id: dict[str, int] = {}
+    first_indices: list[int] = []
     cameras: list = [None] * n
     model_names: list[str] = [""] * n
 
@@ -527,10 +538,16 @@ def _prepare_observations(observations: list[Observation]) -> PreparedObservatio
             image_id = len(image_names)
             name_to_id[obs.image_name] = image_id
             image_names.append(obs.image_name)
+            first_indices.append(k)
         image_ids[k] = image_id
+
+    first = np.asarray(first_indices, dtype=np.int64)
+    R_images = R_all[first]
+    t_images = t_all[first]
 
     pinhole_ok = all(name in PINHOLE_MODELS for name in model_names)
     fx = fy = cx = cy = None
+    fx_images = fy_images = cx_images = cy_images = None
     if pinhole_ok:
         fx = np.empty(n)
         fy = np.empty(n)
@@ -545,6 +562,11 @@ def _prepare_observations(observations: list[Observation]) -> PreparedObservatio
                 fx[k] = fy[k] = params[0]
                 cx[k], cy[k] = params[1], params[2]
 
+        fx_images = fx[first]
+        fy_images = fy[first]
+        cx_images = cx[first]
+        cy_images = cy[first]
+
     return PreparedObservations(
         R_all=R_all,
         t_all=t_all,
@@ -558,6 +580,12 @@ def _prepare_observations(observations: list[Observation]) -> PreparedObservatio
         fy=fy,
         cx=cx,
         cy=cy,
+        R_images=R_images,
+        t_images=t_images,
+        fx_images=fx_images,
+        fy_images=fy_images,
+        cx_images=cx_images,
+        cy_images=cy_images,
         n=n,
     )
 
@@ -581,6 +609,12 @@ def _subset_prepared_observations(
         fy=None if prep.fy is None else prep.fy[indices],
         cx=None if prep.cx is None else prep.cx[indices],
         cy=None if prep.cy is None else prep.cy[indices],
+        R_images=prep.R_images,
+        t_images=prep.t_images,
+        fx_images=prep.fx_images,
+        fy_images=prep.fy_images,
+        cx_images=prep.cx_images,
+        cy_images=prep.cy_images,
         n=len(indices),
     )
 
@@ -670,14 +704,19 @@ def _batch_line_errors(
 
 
 def _best_per_image(errors: np.ndarray, image_ids: np.ndarray) -> list[int]:
-    """One observation index per image: the minimum-error inlier."""
-    valid = np.where(np.isfinite(errors))[0]
-    if len(valid) == 0:
+    """Return the minimum-error inlier observation from each image in O(n)."""
+    valid = np.isfinite(errors)
+    if not np.any(valid):
         return []
-    order = valid[np.lexsort((errors[valid], image_ids[valid]))]
-    ids_sorted = image_ids[order]
-    first_mask = np.concatenate(([True], ids_sorted[1:] != ids_sorted[:-1]))
-    return [int(order[k]) for k in np.where(first_mask)[0]]
+
+    image_count = int(image_ids.max()) + 1
+    best_errors = np.full(image_count, np.inf)
+    np.minimum.at(best_errors, image_ids[valid], errors[valid])
+
+    candidates = np.where(valid & (errors == best_errors[image_ids]))[0]
+    best_indices = np.full(image_count, len(errors), dtype=np.int64)
+    np.minimum.at(best_indices, image_ids[candidates], candidates)
+    return best_indices[best_indices < len(errors)].tolist()
 
 
 def _intersection_of_planes(a: Observation, b: Observation):
@@ -692,6 +731,338 @@ def _intersection_of_planes(a: Observation, b: Observation):
 
     point = sp_lstsq(A, rhs, lapack_driver="gelsy", check_finite=False)[0]
     return point, direction
+
+
+def _batch_plane_intersections(
+    normals: np.ndarray,
+    centers: np.ndarray,
+    pairs: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Intersect many pairs of interpretation planes in one NumPy operation."""
+    normal_a = normals[pairs[:, 0]]
+    normal_b = normals[pairs[:, 1]]
+    center_a = centers[pairs[:, 0]]
+    center_b = centers[pairs[:, 1]]
+
+    direction_raw = np.cross(normal_a, normal_b)
+    direction_norm_sq = np.einsum("ij,ij->i", direction_raw, direction_raw)
+    valid = np.isfinite(direction_norm_sq) & (direction_norm_sq >= EPS_PARALLEL_SIN**2)
+    safe_norm_sq = np.where(valid, direction_norm_sq, 1.0)
+
+    rhs_a = np.einsum("ij,ij->i", normal_a, center_a)
+    rhs_b = np.einsum("ij,ij->i", normal_b, center_b)
+    points = (
+        rhs_a[:, None] * np.cross(normal_b, direction_raw)
+        + rhs_b[:, None] * np.cross(direction_raw, normal_a)
+    ) / safe_norm_sq[:, None]
+    directions = direction_raw / np.sqrt(safe_norm_sq)[:, None]
+
+    valid &= np.all(np.isfinite(points), axis=1)
+    valid &= np.all(np.isfinite(directions), axis=1)
+    return points, directions, valid
+
+
+def _batch_line_errors_many(
+    prep: PreparedObservations,
+    points: np.ndarray,
+    directions: np.ndarray,
+    pixel_tol: float,
+) -> np.ndarray:
+    """Return endpoint-to-line errors for candidates against all observations.
+
+    Candidate and image dimensions are evaluated together, avoiding thousands
+    of small per-hypothesis NumPy calls during line generation.
+    """
+    if not prep.pinhole_ok:
+        raise ValueError("Batched projection requires pinhole camera models")
+    assert (
+        prep.fx_images is not None
+        and prep.fy_images is not None
+        and prep.cx_images is not None
+        and prep.cy_images is not None
+    )
+
+    candidate_count = len(points)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        pc = np.einsum("ijk,bk->bij", prep.R_images, points) + prep.t_images[None, :, :]
+        dc = np.einsum("ijk,bk->bij", prep.R_images, directions)
+        plane_normals = np.cross(pc, dc)
+
+        a = plane_normals[:, :, 0] / prep.fx_images[None, :]
+        b = plane_normals[:, :, 1] / prep.fy_images[None, :]
+        line_norm = np.hypot(a, b)
+
+        dc_z = dc[:, :, 2]
+        pc_z = pc[:, :, 2]
+        target_z = np.maximum(LINE_MIN_OFFSET, np.abs(pc_z) * LINE_OFFSET_FRACTION)
+        small_dc = np.abs(dc_z) < EPS_DIRECTION
+        safe_dc_z = np.where(small_dc, 1.0, dc_z)
+        t0 = np.where(small_dc, 0.0, (target_z - pc_z) / safe_dc_z)
+        center_len = np.linalg.norm(pc + t0[:, :, None] * dc, axis=2)
+        delta = np.maximum(center_len * LINE_SAMPLE_FRACTION, LINE_SAMPLE_MIN)
+
+        depth_a = pc_z + t0 * dc_z
+        depth_b = pc_z + (t0 + delta) * dc_z
+        valid_images = (
+            (depth_a > EPS_CAM_DEPTH)
+            & (depth_b > EPS_CAM_DEPTH)
+            & np.isfinite(line_norm)
+            & (line_norm > EPS_UNIT)
+        )
+
+        # Retain the original projected-sample degeneracy check, computed once
+        # per candidate and image rather than once per candidate and segment.
+        sample_a = pc + t0[:, :, None] * dc
+        sample_b = pc + (t0 + delta)[:, :, None] * dc
+        safe_depth_a = np.where(valid_images, depth_a, 1.0)
+        safe_depth_b = np.where(valid_images, depth_b, 1.0)
+        ax = (
+            prep.fx_images[None, :] * sample_a[:, :, 0] / safe_depth_a
+            + prep.cx_images[None, :]
+        )
+        ay = (
+            prep.fy_images[None, :] * sample_a[:, :, 1] / safe_depth_a
+            + prep.cy_images[None, :]
+        )
+        bx = (
+            prep.fx_images[None, :] * sample_b[:, :, 0] / safe_depth_b
+            + prep.cx_images[None, :]
+        )
+        by = (
+            prep.fy_images[None, :] * sample_b[:, :, 1] / safe_depth_b
+            + prep.cy_images[None, :]
+        )
+        sample_length = np.hypot(bx - ax, by - ay)
+        valid_images &= np.isfinite(sample_length) & (sample_length >= EPS_SEGMENT)
+
+        safe_norm = np.where(valid_images, line_norm, 1.0)
+        a = a / safe_norm
+        b = b / safe_norm
+        c = (
+            plane_normals[:, :, 2]
+            - (
+                plane_normals[:, :, 0]
+                * prep.cx_images[None, :]
+                / prep.fx_images[None, :]
+            )
+            - (
+                plane_normals[:, :, 1]
+                * prep.cy_images[None, :]
+                / prep.fy_images[None, :]
+            )
+        ) / safe_norm
+
+        obs_a = a[:, prep.image_ids]
+        obs_b = b[:, prep.image_ids]
+        obs_c = c[:, prep.image_ids]
+        d0 = np.abs(
+            obs_a * prep.p0_all[None, :, 0] + obs_b * prep.p0_all[None, :, 1] + obs_c
+        )
+        d1 = np.abs(
+            obs_a * prep.p1_all[None, :, 0] + obs_b * prep.p1_all[None, :, 1] + obs_c
+        )
+        errors = np.maximum(d0, d1)
+        valid_observations = valid_images[:, prep.image_ids]
+        errors = np.where(
+            valid_observations & np.isfinite(errors) & (errors <= pixel_tol),
+            errors,
+            np.inf,
+        )
+
+    return errors
+
+
+@njit(cache=True, parallel=True)
+def _numba_best_per_image_kernel(
+    points: np.ndarray,
+    directions: np.ndarray,
+    rotations: np.ndarray,
+    translations: np.ndarray,
+    fx: np.ndarray,
+    fy: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    p0: np.ndarray,
+    p1: np.ndarray,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    pixel_tol: float,
+) -> np.ndarray:
+    """Score candidate lines without allocating candidate-by-segment arrays.
+
+    Each candidate is projected once per image. Its projected 2D line is then
+    tested against all segments in that image in compiled code. The result
+    contains the best segment's row in the sorted observation arrays, or -1.
+    """
+    candidate_count = points.shape[0]
+    image_count = rotations.shape[0]
+    supports = np.full((candidate_count, image_count), -1, dtype=np.int64)
+
+    for candidate_index in prange(candidate_count):
+        px = points[candidate_index, 0]
+        py = points[candidate_index, 1]
+        pz = points[candidate_index, 2]
+        dx = directions[candidate_index, 0]
+        dy = directions[candidate_index, 1]
+        dz = directions[candidate_index, 2]
+
+        for image_index in range(image_count):
+            first = starts[image_index]
+            last = ends[image_index]
+            if first >= last:
+                continue
+
+            rotation = rotations[image_index]
+            translation = translations[image_index]
+
+            pcx = (
+                rotation[0, 0] * px
+                + rotation[0, 1] * py
+                + rotation[0, 2] * pz
+                + translation[0]
+            )
+            pcy = (
+                rotation[1, 0] * px
+                + rotation[1, 1] * py
+                + rotation[1, 2] * pz
+                + translation[1]
+            )
+            pcz = (
+                rotation[2, 0] * px
+                + rotation[2, 1] * py
+                + rotation[2, 2] * pz
+                + translation[2]
+            )
+            dcx = rotation[0, 0] * dx + rotation[0, 1] * dy + rotation[0, 2] * dz
+            dcy = rotation[1, 0] * dx + rotation[1, 1] * dy + rotation[1, 2] * dz
+            dcz = rotation[2, 0] * dx + rotation[2, 1] * dy + rotation[2, 2] * dz
+
+            # Plane through the camera centre containing the projected 3D line.
+            n0 = pcy * dcz - pcz * dcy
+            n1 = pcz * dcx - pcx * dcz
+            n2 = pcx * dcy - pcy * dcx
+            a = n0 / fx[image_index]
+            b = n1 / fy[image_index]
+            line_norm = np.sqrt(a * a + b * b)
+            if not np.isfinite(line_norm) or line_norm <= EPS_UNIT:
+                continue
+
+            # Preserve the previous positive-depth and projected-sample checks.
+            target_z = max(LINE_MIN_OFFSET, abs(pcz) * LINE_OFFSET_FRACTION)
+            if abs(dcz) < EPS_DIRECTION:
+                t0 = 0.0
+            else:
+                t0 = (target_z - pcz) / dcz
+            center_x = pcx + t0 * dcx
+            center_y = pcy + t0 * dcy
+            center_z = pcz + t0 * dcz
+            center_len = np.sqrt(
+                center_x * center_x + center_y * center_y + center_z * center_z
+            )
+            delta = max(center_len * LINE_SAMPLE_FRACTION, LINE_SAMPLE_MIN)
+            depth_a = pcz + t0 * dcz
+            depth_b = pcz + (t0 + delta) * dcz
+            if depth_a <= EPS_CAM_DEPTH or depth_b <= EPS_CAM_DEPTH:
+                continue
+
+            sample_ax = pcx + t0 * dcx
+            sample_ay = pcy + t0 * dcy
+            sample_bx = pcx + (t0 + delta) * dcx
+            sample_by = pcy + (t0 + delta) * dcy
+            image_ax = fx[image_index] * sample_ax / depth_a + cx[image_index]
+            image_ay = fy[image_index] * sample_ay / depth_a + cy[image_index]
+            image_bx = fx[image_index] * sample_bx / depth_b + cx[image_index]
+            image_by = fy[image_index] * sample_by / depth_b + cy[image_index]
+            sample_length = np.sqrt(
+                (image_bx - image_ax) * (image_bx - image_ax)
+                + (image_by - image_ay) * (image_by - image_ay)
+            )
+            if not np.isfinite(sample_length) or sample_length < EPS_SEGMENT:
+                continue
+
+            a /= line_norm
+            b /= line_norm
+            c = (
+                n2
+                - n0 * cx[image_index] / fx[image_index]
+                - n1 * cy[image_index] / fy[image_index]
+            ) / line_norm
+
+            best_error = np.inf
+            best_index = -1
+            for observation_index in range(first, last):
+                d0 = abs(
+                    a * p0[observation_index, 0] + b * p0[observation_index, 1] + c
+                )
+                d1 = abs(
+                    a * p1[observation_index, 0] + b * p1[observation_index, 1] + c
+                )
+                error = max(d0, d1)
+                if np.isfinite(error) and error <= pixel_tol and error < best_error:
+                    best_error = error
+                    best_index = observation_index
+
+            supports[candidate_index, image_index] = best_index
+
+    return supports
+
+
+def _prepare_numba_support_data(
+    prep: PreparedObservations,
+) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
+    """Group segments by image and compact the camera arrays for Numba."""
+    if not prep.pinhole_ok:
+        raise ValueError("Numba scoring requires pinhole camera models")
+    assert (
+        prep.fx_images is not None
+        and prep.fy_images is not None
+        and prep.cx_images is not None
+        and prep.cy_images is not None
+    )
+
+    observation_order = np.argsort(prep.image_ids, kind="stable").astype(np.int64)
+    sorted_image_ids = prep.image_ids[observation_order]
+    active_image_ids, starts = np.unique(sorted_image_ids, return_index=True)
+    ends = np.concatenate((starts[1:], np.asarray([len(observation_order)])))
+
+    data = (
+        np.ascontiguousarray(prep.R_images[active_image_ids]),
+        np.ascontiguousarray(prep.t_images[active_image_ids]),
+        np.ascontiguousarray(prep.fx_images[active_image_ids]),
+        np.ascontiguousarray(prep.fy_images[active_image_ids]),
+        np.ascontiguousarray(prep.cx_images[active_image_ids]),
+        np.ascontiguousarray(prep.cy_images[active_image_ids]),
+        np.ascontiguousarray(prep.p0_all[observation_order]),
+        np.ascontiguousarray(prep.p1_all[observation_order]),
+        np.ascontiguousarray(starts.astype(np.int64)),
+        np.ascontiguousarray(ends.astype(np.int64)),
+    )
+    return data, observation_order
+
+
+def _batch_best_per_image_many(
+    prep: PreparedObservations,
+    points: np.ndarray,
+    directions: np.ndarray,
+    pixel_tol: float,
+    support_data: tuple[tuple[np.ndarray, ...], np.ndarray] | None = None,
+) -> list[list[int]]:
+    """Find each candidate's best segment per image using compiled loops."""
+    if support_data is None:
+        support_data = _prepare_numba_support_data(prep)
+    data, observation_order = support_data
+    supports = _numba_best_per_image_kernel(
+        np.ascontiguousarray(points),
+        np.ascontiguousarray(directions),
+        *data,
+        float(pixel_tol),
+    )
+
+    result: list[list[int]] = []
+    for row in supports:
+        sorted_indices = row[row >= 0]
+        result.append(observation_order[sorted_indices].tolist())
+    return result
 
 
 def _fit_line(obs_indices: list[int], observations: list[Observation]):
@@ -800,42 +1171,122 @@ def match_lines(
             overlap_neighbors[name_b].add(name_a)
 
     hypotheses: list[Hypothesis] = []
-    active_pair: tuple[str, str] | None = None
-    active_indices = np.arange(prep.n, dtype=np.int64)
-    active_prep = prep
+    observation_normals = np.vstack(
+        [observation.normal for observation in observations]
+    )
+    observation_centers = np.vstack(
+        [observation.center for observation in observations]
+    )
 
-    for i, j in pairs:
-        candidate = _intersection_of_planes(observations[i], observations[j])
-        if candidate is None:
-            continue
-        point, direction = candidate
+    # Pairs are emitted in image-pair order by _build_observation_pairs. Process
+    # one image pair at a time so all candidates in a batch share the same
+    # compact set of COLMAP-overlapping support images.
+    # Keep progress accounting global across all eligible image pairs.
+    progress_interval = max(1, (len(pairs) + 9) // 10)
+    batch_size = min(256, progress_interval)
+    processed_pairs = 0
+    next_progress_percent = 10
 
-        if image_pair_overlaps is not None:
-            source_pair = tuple(
-                sorted((observations[i].image_name, observations[j].image_name))
-            )
-            if source_pair != active_pair:
-                support_names = (
-                    {source_pair[0], source_pair[1]}
-                    | overlap_neighbors[source_pair[0]]
-                    | overlap_neighbors[source_pair[1]]
+    pair_start = 0
+    while pair_start < len(pairs):
+        first_i, first_j = pairs[pair_start]
+        source_pair = tuple(
+            sorted((observations[first_i].image_name, observations[first_j].image_name))
+        )
+        pair_end = pair_start + 1
+        while pair_end < len(pairs):
+            pair_i, pair_j = pairs[pair_end]
+            pair_names = tuple(
+                sorted(
+                    (observations[pair_i].image_name, observations[pair_j].image_name)
                 )
-                selected_indices = sorted(
-                    observation_index
-                    for image_name in support_names
-                    for observation_index in observations_by_image.get(image_name, [])
-                )
-                active_indices = np.asarray(selected_indices, dtype=np.int64)
-                active_prep = _subset_prepared_observations(prep, active_indices)
-                active_pair = source_pair
-
-        errors = _batch_line_errors(active_prep, point, direction, pixel_tol)
-        local_inliers = _best_per_image(errors, active_prep.image_ids)
-        inliers = active_indices[np.asarray(local_inliers, dtype=np.int64)].tolist()
-        if len(inliers) >= min_views:
-            hypotheses.append(
-                Hypothesis(point, direction, inliers, float(len(inliers)))
             )
+            if pair_names != source_pair:
+                break
+            pair_end += 1
+
+        if image_pair_overlaps is None:
+            active_indices = np.arange(prep.n, dtype=np.int64)
+            active_prep = prep
+        else:
+            support_names = (
+                {source_pair[0], source_pair[1]}
+                | overlap_neighbors[source_pair[0]]
+                | overlap_neighbors[source_pair[1]]
+            )
+            selected_indices = sorted(
+                observation_index
+                for image_name in support_names
+                for observation_index in observations_by_image.get(image_name, [])
+            )
+            active_indices = np.asarray(selected_indices, dtype=np.int64)
+            active_prep = _subset_prepared_observations(prep, active_indices)
+
+        pair_group = np.asarray(pairs[pair_start:pair_end], dtype=np.int64)
+        support_data = (
+            _prepare_numba_support_data(active_prep) if active_prep.pinhole_ok else None
+        )
+        # The compiled scorer uses bounded per-candidate scratch space, so
+        # larger batches reduce Python/JIT dispatch overhead safely. The
+        # global batch size also keeps progress updates timely for small runs.
+        for batch_start in range(0, len(pair_group), batch_size):
+            pair_batch = pair_group[batch_start : batch_start + batch_size]
+            points, directions, valid_candidates = _batch_plane_intersections(
+                observation_normals,
+                observation_centers,
+                pair_batch,
+            )
+            valid_indices = np.flatnonzero(valid_candidates)
+            if len(valid_indices) > 0:
+                points = points[valid_indices]
+                directions = directions[valid_indices]
+                if active_prep.pinhole_ok:
+                    local_supports = _batch_best_per_image_many(
+                        active_prep,
+                        points,
+                        directions,
+                        pixel_tol,
+                        support_data=support_data,
+                    )
+                else:
+                    # Distorted camera models keep the established pycolmap
+                    # projection fallback; plane intersections are batched.
+                    local_supports = []
+                    for point, direction in zip(points, directions, strict=True):
+                        errors = _batch_line_errors(
+                            active_prep, point, direction, pixel_tol
+                        )
+                        local_supports.append(
+                            _best_per_image(errors, active_prep.image_ids)
+                        )
+
+                for candidate_index, local_inliers in enumerate(local_supports):
+                    if len(local_inliers) < min_views:
+                        continue
+                    inliers = active_indices[
+                        np.asarray(local_inliers, dtype=np.int64)
+                    ].tolist()
+                    hypotheses.append(
+                        Hypothesis(
+                            points[candidate_index],
+                            directions[candidate_index],
+                            inliers,
+                            float(len(inliers)),
+                        )
+                    )
+
+            processed_pairs += len(pair_batch)
+            progress_percent = (processed_pairs * 100) // len(pairs)
+            # Emit every crossed 10% boundary, even when a batch crosses more
+            # than one boundary (or the final batch is shorter).
+            while (
+                next_progress_percent <= progress_percent
+                and next_progress_percent <= 100
+            ):
+                LOG.info("Hypothesis generation progress: %d%%", next_progress_percent)
+                next_progress_percent += 10
+
+        pair_start = pair_end
 
     LOG.info("Generated %d valid 3D line hypotheses", len(hypotheses))
 
