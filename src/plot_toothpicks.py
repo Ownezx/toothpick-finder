@@ -559,7 +559,9 @@ def save_plot(
 def show_estimation_cli() -> None:
     """Parse CLI arguments and delegate to run_show with plain values."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-p", "--project-dir", default="colmap_project")
+    parser.add_argument(
+        "-p", "--project-dir", default="colmap_project", help="Path to colmap directory"
+    )
     parser.add_argument(
         "-t",
         "--toothpicks-dir",

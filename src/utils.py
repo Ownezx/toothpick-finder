@@ -99,6 +99,8 @@ def iter_image_files(directory: Path) -> list[Path]:
     """Return supported image files in stable filename order."""
     if not directory.is_dir():
         return []
+    for path in directory.iterdir():
+        print(path)
     return sorted(
         (
             path

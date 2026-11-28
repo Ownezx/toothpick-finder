@@ -1,7 +1,7 @@
 import argparse
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PosixPath
 from typing import cast
 
 import apriltag
@@ -86,8 +86,10 @@ def detect_apriltag(
     return detections
 
 
-def generate_result_image(input: Path | np.ndarray, detections, config: DetectConfig):
-    if type(input) is Path:
+def generate_result_image(
+    input: PosixPath | Path | np.ndarray, detections, config: DetectConfig
+):
+    if type(input) is Path or type(input) is PosixPath:
         loaded_image = cv2.imread(input, cv2.IMREAD_COLOR)
         assert loaded_image is not None
     elif type(input) is np.ndarray:

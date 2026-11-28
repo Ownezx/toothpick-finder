@@ -80,11 +80,11 @@ class DetectConfig:
     scale of the COLMAP reconstruction (cm per COLMAP unit)."""
 
     # --- Toothpick 3D line matching ---
-    toothpick_min_views: int = 2
+    toothpick_min_views: int = 4
     """Minimum number of distinct camera views required to accept a matched
     3D toothpick line."""
 
-    pixel_tolerance: float = 8.0
+    pixel_tolerance: float = 25.0
     """Maximum endpoint-to-line distance (pixels) when matching 2D toothpick
     detections across views."""
 
