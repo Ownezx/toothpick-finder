@@ -77,8 +77,8 @@ def detect_apriltag(
     return detections
 
 
-def generate_result_image(input: str | np.ndarray, detections, config: DetectConfig):
-    if type(input) is str:
+def generate_result_image(input: Path | np.ndarray, detections, config: DetectConfig):
+    if type(input) is Path:
         loaded_image = cv2.imread(input, cv2.IMREAD_COLOR)
         assert loaded_image is not None
     elif type(input) is np.ndarray:
