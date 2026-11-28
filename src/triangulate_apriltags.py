@@ -17,13 +17,13 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pycolmap
 from scipy.linalg import svd as sp_svd
 
 from config import DetectConfig, load_calibration
-from utils import find_model_path
 
 LOG = logging.getLogger("triangulate_apriltags")
 
@@ -637,7 +637,3 @@ def run_triangulation(project: Path, detections: Path, output: Path) -> None:
     }
     (output / "apriltag_3d.json").write_text(json.dumps(serializable, indent=2))
     LOG.info("Results written to: %s", output.resolve())
-
-
-if __name__ == "__main__":
-    triangulate_apriltags_cli()
