@@ -24,6 +24,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pycolmap
@@ -31,6 +32,7 @@ from scipy.linalg import lstsq as sp_lstsq
 from scipy.linalg import svd as sp_svd
 
 from config import DetectConfig, load_calibration
+from utils import find_model_path
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -39,7 +41,6 @@ from config import DetectConfig, load_calibration
 LOG = logging.getLogger("match_toothpicks")
 
 JSON_SUFFIX = ".json"
-COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
 
 # Camera models with purely linear projection (no distortion) -> fast path.
 PINHOLE_MODELS = frozenset({"PINHOLE", "SIMPLE_PINHOLE"})
@@ -137,35 +138,6 @@ def _camera_ray(camera, xy: np.ndarray) -> np.ndarray:
     return _unit(ray)
 
 
-def _find_model_path(project: Path) -> Path:
-    """Locate the first valid COLMAP sparse model in a project directory."""
-    sparse = project / "sparse"
-    if not sparse.is_dir():
-        raise FileNotFoundError(
-            f"COLMAP sparse directory does not exist: {sparse.resolve()}"
-        )
-
-    if any((sparse / name).is_file() for name in COLMAP_MODEL_FILES):
-        return sparse
-
-    valid_models = sorted(
-        (
-            p
-            for p in sparse.iterdir()
-            if p.is_dir() and any((p / name).is_file() for name in COLMAP_MODEL_FILES)
-        ),
-        key=lambda p: p.name,
-    )
-    if not valid_models:
-        raise FileNotFoundError(
-            f"No COLMAP model found under {sparse.resolve()}. "
-            "Expected sparse/0/cameras.bin or cameras.txt."
-        )
-    if len(valid_models) > 1:
-        LOG.warning("Multiple COLMAP models found; using %s", valid_models[0])
-    return valid_models[0]
-
-
 def _resolve_detection_json(detections_dir: Path, image_name: str) -> Path | None:
     """Resolve a detector JSON by full COLMAP name, then by basename."""
     candidates = (
@@ -240,7 +212,7 @@ def load_observations(
             f"Detection directory does not exist: {detections_dir.resolve()}"
         )
 
-    model_path = _find_model_path(project)
+    model_path = find_model_path(project)
     LOG.info("Loading COLMAP model: %s", model_path.resolve())
     reconstruction = pycolmap.Reconstruction(str(model_path))
 

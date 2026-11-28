@@ -4,6 +4,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
+
 
 @dataclass
 class CommonNamespace:
@@ -84,3 +86,31 @@ def validate_arguments(launch_arguments: CommonNamespace):
             raise FileExistsError(
                 "Output folder already exists, if you want to delete folder on launch use -f"
             )
+
+
+def find_model_path(project: Path) -> Path:
+    """Locate the first valid COLMAP sparse model under a project directory."""
+    sparse = project / "sparse"
+    if not sparse.is_dir():
+        raise FileNotFoundError(
+            f"COLMAP sparse directory not found: {sparse.resolve()}"
+        )
+    # Model files may sit directly under sparse/ or under sparse/0/ etc.
+    if any((sparse / n).is_file() for n in COLMAP_MODEL_FILES):
+        return sparse
+    models = sorted(
+        (
+            p
+            for p in sparse.iterdir()
+            if p.is_dir() and any((p / n).is_file() for n in COLMAP_MODEL_FILES)
+        ),
+        key=lambda p: p.name,
+    )
+    if not models:
+        raise FileNotFoundError(
+            f"No COLMAP model under {sparse.resolve()} "
+            "(expected sparse/0/cameras.bin or cameras.txt)"
+        )
+    if len(models) > 1:
+        LOG.warning("Multiple COLMAP models found; using %s", models[0])
+    return models[0]

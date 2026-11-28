@@ -23,11 +23,11 @@ import pycolmap
 from scipy.linalg import svd as sp_svd
 
 from config import DetectConfig, load_calibration
+from utils import find_model_path
 
 LOG = logging.getLogger("triangulate_apriltags")
 
 JSON_SUFFIX = ".json"
-COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
 APRILTAG_KEY = "april_tags"
 CORNERS_PER_TAG = 4
 
@@ -94,33 +94,6 @@ class ScaleEstimate:
 
 
 # -- Loading ----------------------------------------------------------------
-def _find_model_path(project: Path) -> Path:
-    """Locate the first valid COLMAP sparse model under a project directory."""
-    sparse = project / "sparse"
-    if not sparse.is_dir():
-        raise FileNotFoundError(
-            f"COLMAP sparse directory not found: {sparse.resolve()}"
-        )
-    if any((sparse / n).is_file() for n in COLMAP_MODEL_FILES):
-        return sparse
-    models = sorted(
-        (
-            p
-            for p in sparse.iterdir()
-            if p.is_dir() and any((p / n).is_file() for n in COLMAP_MODEL_FILES)
-        ),
-        key=lambda p: p.name,
-    )
-    if not models:
-        raise FileNotFoundError(
-            f"No COLMAP model under {sparse.resolve()} "
-            "(expected sparse/0/cameras.bin or cameras.txt)"
-        )
-    if len(models) > 1:
-        LOG.warning("Multiple COLMAP models found; using %s", models[0])
-    return models[0]
-
-
 def _resolve_detection_json(detections_dir: Path, image_name: str) -> Path | None:
     """Find a detector JSON for the image (full COLMAP name, then basename)."""
     for candidate in (
@@ -149,59 +122,78 @@ def _normalize_corner(camera, pixel: np.ndarray) -> np.ndarray | None:
 def load_observations(
     project: Path, detections_dir: Path
 ) -> tuple[list[TagObservation], np.ndarray]:
-    """Load AprilTag observations and camera centres from COLMAP + JSON files."""
+    """Load AprilTag observations and camera centres from COLMAP + JSON files.
+
+    For each registered COLMAP image we:
+      1. Read the camera pose (R, t) and store the camera centre -R^T t.
+      2. Look up the matching detection JSON in `detections_dir`.
+      3. Parse it, validate each tag entry, and normalize its corners.
+
+    Only observations that survive validation end up in the returned list.
+    """
 
     if not detections_dir.is_dir():
         raise FileNotFoundError(
             f"Detection directory not found: {detections_dir.resolve()}"
         )
 
-    model_path = _find_model_path(project)
+    model_path = find_model_path(project)
     LOG.info("Loading COLMAP model: %s", model_path.resolve())
     reconstruction = pycolmap.Reconstruction(str(model_path))
 
     observations: list[TagObservation] = []
     centers: list[np.ndarray] = []
-    counts = dict.fromkeys(
-        (
-            "registered",
-            "matched",
-            "missing",
-            "bad_json",
-            "empty",
-            "bad_tags",
-            "bad_corners",
-            "pose_skipped",
-        ),
-        0,
-    )
-    missing_ex: list[str] = []
-    problem_ex: list[str] = []
+
+    # Per-stage counters used for the summary log and the empty-result error.
+    counts = {
+        "registered": 0,  # images in the COLMAP reconstruction
+        "matched": 0,  # images with a detection JSON present
+        "missing": 0,  # images without a detection JSON
+        "bad_json": 0,  # JSON unreadable or wrong shape
+        "empty": 0,  # JSON valid but "april_tags" is empty
+        "bad_tags": 0,  # tag entries with malformed id/corners
+        "bad_corners": 0,  # corners couldn't be normalized
+        "pose_skipped": 0,  # tags dropped because the pose failed
+    }
+    missing_ex: list[str] = []  # sample images without a JSON
+    problem_ex: list[str] = []  # sample per-image problems
 
     for image in reconstruction.images.values():
         counts["registered"] += 1
         name = image.name
 
-        # Camera pose: computed for every registered image, even ones without JSON.
-        camera = R = t = center = pose_error = None
+        # --- Read the camera pose ----------------------------------
+        # Pose is computed for every registered image, even ones that later
+        # have no JSON file: we still want the camera centre in the plot.
+        camera = None
+        R = None
+        t = None
+        center = None
+        pose_error = None
         try:
             camera = reconstruction.cameras[image.camera_id]
             world_to_cam = image.cam_from_world()
             R = np.asarray(world_to_cam.rotation.matrix(), dtype=float)
             t = np.asarray(world_to_cam.translation, dtype=float).reshape(3)
-            if not (
+
+            # Sanity-check the pose before using it.
+            pose_ok = (
                 R.shape == (3, 3) and np.all(np.isfinite(R)) and np.all(np.isfinite(t))
-            ):
+            )
+            if not pose_ok:
                 raise ValueError("non-finite or malformed pose")
+
             # COLMAP: X_cam = R X_world + t  =>  world centre = -R^T t
             center = -R.T @ t
             if not np.all(np.isfinite(center)):
                 raise ValueError("non-finite centre")
             centers.append(center)
         except Exception as exc:
+            # Remember the failure so we can skip tags for this image later.
             pose_error = exc
             problem_ex.append(f"{name}: pose ({type(exc).__name__}: {exc})")
 
+        # --- 2. Find the matching detection JSON ----------------------
         json_path = _resolve_detection_json(detections_dir, name)
         if json_path is None:
             counts["missing"] += 1
@@ -209,6 +201,7 @@ def load_observations(
             continue
         counts["matched"] += 1
 
+        # --- 3. Parse and validate the JSON ---------------------------
         try:
             payload = json.loads(json_path.read_text())
         except (OSError, json.JSONDecodeError) as exc:
@@ -216,20 +209,32 @@ def load_observations(
             problem_ex.append(f"{json_path.name}: {exc}")
             continue
 
-        raw_tags = payload.get(APRILTAG_KEY) if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            counts["bad_json"] += 1
+            problem_ex.append(f"{json_path.name}: payload is not a JSON object")
+            continue
+
+        raw_tags = payload.get(APRILTAG_KEY)
         if not isinstance(raw_tags, list):
             counts["bad_json"] += 1
             problem_ex.append(f"{json_path.name}: missing '{APRILTAG_KEY}' array")
             continue
+
         if not raw_tags:
             counts["empty"] += 1
             continue
+
+        # Without a valid pose, corners cannot be normalized.
         if pose_error is not None:
             counts["pose_skipped"] += len(raw_tags)
             continue
 
+        # --- 4. Process each tag entry --------------------------------
+        # Keep only the first detection per tag_id per image: duplicates from
+        # the same frame would give identical observations and skew the fit.
         seen: set[int] = set()
         for entry in raw_tags:
+            # Parse tag id and 4x2 corner array; reject malformed entries.
             try:
                 tag_id = int(entry[0])
                 corners_2d = np.asarray(entry[1], dtype=float).reshape(
@@ -243,18 +248,20 @@ def load_observations(
                 continue
 
             if tag_id in seen:
-                continue  # keep first detection per tag per image
+                continue
             seen.add(tag_id)
 
+            # Normalize each pixel corner to the pinhole model. If any corner
+            # fails, drop the whole tag so partial tags don't leak through.
             corners_norm = np.empty((CORNERS_PER_TAG, 2))
-            ok = True
+            all_corners_ok = True
             for k in range(CORNERS_PER_TAG):
                 n = _normalize_corner(camera, corners_2d[k])
                 if n is None:
-                    ok = False
+                    all_corners_ok = False
                     break
                 corners_norm[k] = n
-            if not ok:
+            if not all_corners_ok:
                 counts["bad_corners"] += 1
                 problem_ex.append(f"{json_path.name}, tag {tag_id}: bad corners")
                 continue
@@ -263,6 +270,7 @@ def load_observations(
                 TagObservation(name, tag_id, corners_2d, corners_norm, camera, R, t)
             )
 
+    # -- Summary -------------------------------------------------------
     LOG.info(
         "Loading: %d images, %d matched, %d missing, %d bad JSON, "
         "%d empty, %d bad tags, %d bad corners, %d pose-skipped, "
@@ -278,21 +286,34 @@ def load_observations(
         len(observations),
         len(centers),
     )
+
     if missing_ex:
+        shown = missing_ex[:MAX_MISSING_EXAMPLES]
         LOG.warning(
-            "Images without JSON (first %d): %s",
-            MAX_MISSING_EXAMPLES,
-            ", ".join(missing_ex[:MAX_MISSING_EXAMPLES]),
+            "Images without JSON (first %d of %d): %s",
+            len(shown),
+            len(missing_ex),
+            ", ".join(shown),
         )
     for ex in problem_ex[:MAX_PROBLEM_EXAMPLES]:
         LOG.warning("Detail: %s", ex)
+    if len(problem_ex) > MAX_PROBLEM_EXAMPLES:
+        LOG.warning(
+            "(%d more loading problems suppressed)",
+            len(problem_ex) - MAX_PROBLEM_EXAMPLES,
+        )
 
     if not observations:
         raise RuntimeError(
-            f"No observations loaded from {detections_dir.resolve()}.\n"
-            f"Registered images: {counts['registered']}, "
-            f"matched JSONs: {counts['matched']}, "
-            f"missing JSONs: {counts['missing']}.\n"
+            "No usable AprilTag observations were loaded.\n"
+            f"Detection directory: {detections_dir.resolve()}\n"
+            f"Registered images: {counts['registered']}\n"
+            f"Matched JSON files: {counts['matched']}\n"
+            f"Missing JSON files: {counts['missing']}\n"
+            f"Malformed/empty JSON files: "
+            f"{counts['bad_json'] + counts['empty']}\n"
+            f"Malformed tag entries: {counts['bad_tags']}\n"
+            f"Unnormalized corners: {counts['bad_corners']}\n"
             'Expected format: {"april_tags": [[id, [[x,y],...x4]], ...]}'
         )
 
@@ -357,11 +378,12 @@ def _triangulate_corner_iterative(observations, corner_idx, tag_min_views, rms_t
                 observations[i].camera,
                 X,
             )
-            errors[j] = (
-                np.inf
-                if proj is None
-                else np.linalg.norm(proj - observations[i].corners_2d[corner_idx])
-            )
+            if proj is None:
+                errors[j] = np.inf
+            else:
+                detected = observations[i].corners_2d[corner_idx]
+                errors[j] = np.linalg.norm(proj - detected)
+
         if not np.all(np.isfinite(errors)):
             return None
 
@@ -369,7 +391,8 @@ def _triangulate_corner_iterative(observations, corner_idx, tag_min_views, rms_t
         if rms <= rms_tol_px:
             return X, rms, active
 
-        active.pop(int(np.argmax(errors)))  # discard the worst reprojection
+        # Too noisy: drop the worst view and try again with one fewer.
+        active.pop(int(np.argmax(errors)))
 
     return None
 
@@ -439,10 +462,12 @@ def fit_plane(tags: list[TriangulatedTag]) -> PlaneFit | None:
         worst = int(np.argmax(distances))
 
         # Accept when the worst point is not far above the median distance.
-        if (
+        # (The < EPS_HOMOG case catches degenerate all-coincident inputs.)
+        accept = (
             median_dist < EPS_HOMOG
             or distances[worst] <= PLANE_OUTLIER_FACTOR * median_dist
-        ):
+        )
+        if accept:
             rms = float(np.sqrt(np.mean(distances**2)))
             return PlaneFit(centroid, normal, vh[0], vh[1], rms, len(active))
 
@@ -465,30 +490,29 @@ def estimate_scale(
         LOG.warning("Ignoring invalid tag size: %s cm", tag_size_cm)
         return None
 
-    sides = np.array(
-        [
-            float(
-                np.linalg.norm(
-                    tag.corners_3d[(i + 1) % CORNERS_PER_TAG] - tag.corners_3d[i]
-                )
-            )
-            for tag in tags
-            if np.isfinite(tag.corners_3d).all()
-            for i in range(CORNERS_PER_TAG)
-        ]
-    )
-    sides = sides[np.isfinite(sides) & (sides > EPS_SCALE)]
-    if sides.size == 0:
+    # Collect every side of every fully-triangulated tag. Adjacent corners in
+    # detection order are sides; diagonals are intentionally not measured.
+    sides: list[float] = []
+    for tag in tags:
+        if not np.isfinite(tag.corners_3d).all():
+            continue  # need all four corners to identify true sides
+        for i in range(CORNERS_PER_TAG):
+            j = (i + 1) % CORNERS_PER_TAG
+            sides.append(float(np.linalg.norm(tag.corners_3d[j] - tag.corners_3d[i])))
+
+    sides_arr = np.asarray(sides, dtype=float)
+    sides_arr = sides_arr[np.isfinite(sides_arr) & (sides_arr > EPS_SCALE)]
+    if sides_arr.size == 0:
         return None
 
-    median_side_colmap = float(np.median(sides))
+    median_side_colmap = float(np.median(sides_arr))
     cm_per_colmap_unit = tag_size_cm / median_side_colmap
     return ScaleEstimate(
         tag_size_cm=float(tag_size_cm),
         median_tag_side_colmap=median_side_colmap,
         cm_per_colmap_unit=cm_per_colmap_unit,
         colmap_units_per_cm=1.0 / cm_per_colmap_unit,
-        n_sides=int(sides.size),
+        n_sides=int(sides_arr.size),
     )
 
 
