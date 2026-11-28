@@ -17,13 +17,13 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pycolmap
 from scipy.linalg import svd as sp_svd
 
 from config import DetectConfig, load_calibration
+from utils import PYCOLMAP_ERRORS, find_model_path
 
 LOG = logging.getLogger("triangulate_apriltags")
 
@@ -93,7 +93,6 @@ class ScaleEstimate:
     n_sides: int  # sample count for the median
 
 
-# -- Loading ----------------------------------------------------------------
 def _resolve_detection_json(detections_dir: Path, image_name: str) -> Path | None:
     """Find a detector JSON for the image (full COLMAP name, then basename)."""
     for candidate in (
@@ -109,7 +108,7 @@ def _normalize_corner(camera, pixel: np.ndarray) -> np.ndarray | None:
     """Pixel -> normalized 2D image coordinates via pycolmap's cam_from_img."""
     try:
         normalized = camera.cam_from_img(np.asarray(pixel, dtype=float).tolist())
-    except Exception:
+    except PYCOLMAP_ERRORS:
         return None
     if normalized is None:
         return None
@@ -162,14 +161,13 @@ def load_observations(
         counts["registered"] += 1
         name = image.name
 
-        # --- Read the camera pose ----------------------------------
+        # --- 1. Read the camera pose ---------------------------------
         # Pose is computed for every registered image, even ones that later
         # have no JSON file: we still want the camera centre in the plot.
-        camera = None
-        R = None
-        t = None
-        center = None
-        pose_error = None
+        camera: object | None = None
+        R: np.ndarray | None = None
+        t: np.ndarray | None = None
+        pose_error: BaseException | None = None
         try:
             camera = reconstruction.cameras[image.camera_id]
             world_to_cam = image.cam_from_world()
@@ -188,7 +186,7 @@ def load_observations(
             if not np.all(np.isfinite(center)):
                 raise ValueError("non-finite centre")
             centers.append(center)
-        except Exception as exc:
+        except (KeyError, *PYCOLMAP_ERRORS) as exc:
             # Remember the failure so we can skip tags for this image later.
             pose_error = exc
             problem_ex.append(f"{name}: pose ({type(exc).__name__}: {exc})")
@@ -228,6 +226,10 @@ def load_observations(
         if pose_error is not None:
             counts["pose_skipped"] += len(raw_tags)
             continue
+
+        # Type checker: pose_error is None implies the try block succeeded, so
+        # camera/R/t are all set. Narrows the Optional[] types for Pyright.
+        assert camera is not None and R is not None and t is not None
 
         # --- 4. Process each tag entry --------------------------------
         # Keep only the first detection per tag_id per image: duplicates from
@@ -328,7 +330,7 @@ def _project_point(R, t, camera, X_world) -> np.ndarray | None:
         return None
     try:
         return np.asarray(camera.img_from_cam(X_cam.tolist()), dtype=float).reshape(2)
-    except Exception:
+    except PYCOLMAP_ERRORS:
         return None
 
 

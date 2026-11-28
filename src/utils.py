@@ -6,6 +6,9 @@ from pathlib import Path
 
 COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
 
+# Exceptions raised by pycolmap's C++ bindings and numpy for bad inputs.
+PYCOLMAP_ERRORS = (ValueError, RuntimeError, TypeError, AttributeError)
+
 
 @dataclass
 class CommonNamespace:
