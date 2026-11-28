@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 import pycolmap
-from scipy.spatial import cKDTree
+from scipy.spatial import cKDTree  # pyright: ignore[reportAttributeAccessIssue]
 
 from config import DetectConfig, load_calibration
 from utils import find_model_path
@@ -353,7 +353,7 @@ def save_plot(
             0.0,
             0.0,
             1.0,
-            length=scene_span * PLOT_PLANE_NORMAL_FRACTION,
+            length=scene_span * PLOT_PLANE_NORMAL_FRACTION,  # pyright: ignore[reportArgumentType]
             normalize=True,
             color=PLOT_PLANE_NORMAL_COLOR,
             arrow_length_ratio=0.2,
@@ -379,7 +379,7 @@ def save_plot(
         ax.scatter(
             pts[:, 0],
             pts[:, 1],
-            pts[:, 2],
+            pts[:, 2],  # pyright: ignore[reportArgumentType]
             s=PLOT_INTERSECTION_SIZE,
             marker=PLOT_INTERSECTION_MARKER,
             color=PLOT_INTERSECTION_COLOR,
@@ -422,7 +422,7 @@ def save_plot(
             ax.scatter(
                 tag_centroids[:, 0],
                 tag_centroids[:, 1],
-                tag_centroids[:, 2],
+                tag_centroids[:, 2],  # pyright: ignore[reportArgumentType]
                 s=PLOT_TAG_MARKER_SIZE,
                 marker="s",
                 color=PLOT_TAG_SQUARE_COLOR,
@@ -449,7 +449,7 @@ def save_plot(
     ax.scatter(
         centers[:, 0],
         centers[:, 1],
-        centers[:, 2],
+        centers[:, 2],  # pyright: ignore[reportArgumentType]
         s=PLOT_MARKER_SIZE,
         marker="^",
         alpha=0.95,
@@ -466,7 +466,7 @@ def save_plot(
         forwards[:, 0],
         forwards[:, 1],
         forwards[:, 2],
-        length=arrow_len,
+        length=arrow_len,  # pyright: ignore[reportArgumentType]
         normalize=True,
         color=PLOT_CAMERA_ARROW_COLOR,
         arrow_length_ratio=PLOT_CAMERA_ARROW_HEAD,

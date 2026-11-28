@@ -231,7 +231,7 @@ def load_observations(
     missing_examples = []
     problem_examples = []
 
-    for _image_id, image in reconstruction.images.items():
+    for image in reconstruction.images.values():
         counts["registered_images"] += 1
         name = image.name
 
