@@ -10,7 +10,9 @@ Because the physical side length of each AprilTag is known, the reconstruction
 is metrically scaled: the median observed tag side (in COLMAP units) is
 compared to the known side length, yielding a cm-per-COLMAP-unit factor.
 
-Results are written to JSON; use tf-show-estimation for combined 3D
+Triangulation parameters (min_views, rms_tolerance, tag_size_cm) come from
+calibration.json in the detections directory (created with defaults on first
+run). Results are written to JSON; use tf-show-estimation for combined 3D
 visualization.
 """
 
@@ -25,6 +27,8 @@ from pathlib import Path
 import numpy as np
 import pycolmap
 from scipy.linalg import svd as sp_svd
+
+from config import DetectConfig, load_calibration
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -42,15 +46,9 @@ EPS_CAM_DEPTH = 1e-8
 EPS_HOMOG = 1e-12
 EPS_SCALE = 1e-12
 
-# Triangulation / plane defaults
-DEFAULT_MIN_VIEWS = 2
-DEFAULT_RMS_TOL_PX = 8.0
+# Plane-fit constants (structural; not user-tunable)
 MIN_POINTS_FOR_PLANE = 3
 PLANE_OUTLIER_FACTOR = 3.0
-
-# Physical reference: default AprilTag side length (cm). Used to recover the
-# absolute scale of the COLMAP reconstruction (cm per COLMAP unit).
-DEFAULT_TAG_SIZE_CM = 4.0
 
 # Diagnostic caps
 MAX_PROBLEM_EXAMPLES = 10
@@ -59,41 +57,93 @@ MAX_MISSING_EXAMPLES = 5
 
 @dataclass
 class TagObservation:
+    """One AprilTag detection in one image."""
+
     image_name: str
+    """COLMAP image name the tag was detected in."""
+
     tag_id: int
+    """AprilTag ID (e.g. 21, 23, ...)."""
+
     corners_2d: np.ndarray
+    """Detected tag corners in pixels, shape (4, 2), cyclic order."""
+
     corners_norm: np.ndarray
+    """Corners in normalized image coordinates (pinhole model), shape (4, 2)."""
+
     camera: object
+    """pycolmap.Camera used for that image; needed for exact reprojection."""
+
     rotation: np.ndarray
+    """World-to-camera rotation R, shape (3, 3)."""
+
     translation: np.ndarray
+    """World-to-camera translation t, shape (3,)."""
 
 
 @dataclass
 class TriangulatedTag:
+    """A tag whose corners were successfully triangulated across views."""
+
     tag_id: int
+    """AprilTag ID."""
+
     corners_3d: np.ndarray
+    """Triangulated corners in COLMAP world frame, shape (4, 3). Rows that
+    failed triangulation are NaN."""
+
     centroid: np.ndarray
+    """Mean of the valid corners in COLMAP world frame, shape (3,)."""
+
     n_views: int
+    """Number of images that observed this tag."""
+
     rms_px: float
+    """Average corner reprojection RMS (pixels) across valid corners."""
 
 
 @dataclass
 class PlaneFit:
+    """A robust plane fit through the tag centroids."""
+
     centroid: np.ndarray
+    """Mean of the inlier tag centroids (point on the plane), shape (3,)."""
+
     normal: np.ndarray
+    """Unit plane normal, shape (3,)."""
+
     u: np.ndarray
+    """First in-plane basis vector (unit), shape (3,)."""
+
     v: np.ndarray
+    """Second in-plane basis vector (unit), shape (3,). With `u` and
+    `normal`, forms a right-handed frame."""
+
     rms_distance: float
+    """RMS distance of inlier centroids to the fitted plane (COLMAP units)."""
+
     n_points: int
+    """Number of tag centroids kept as inliers in the final fit."""
 
 
 @dataclass
 class ScaleEstimate:
+    """Absolute scale recovered from the known AprilTag side length."""
+
     tag_size_cm: float
+    """Known physical tag side length used as reference (cm)."""
+
     median_tag_side_colmap: float
+    """Median observed tag side length in COLMAP units."""
+
     cm_per_colmap_unit: float
+    """Scale factor: multiply COLMAP distances by this to get cm."""
+
     colmap_units_per_cm: float
+    """Inverse scale factor: multiply cm distances by this to get COLMAP units."""
+
     n_sides: int
+    """Number of side-length samples used in the median."""
 
 
 # ---------------------------------------------------------------------------
@@ -561,40 +611,44 @@ def estimate_scale(
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
+def triangulate_apriltags_cli() -> None:
+    """Parse CLI arguments and delegate to run_triangulation with plain values."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--project-dir", default="colmap_project")
     parser.add_argument("-d", "--detections-dir", default="tfd_apriltag_output")
     parser.add_argument("-o", "--output-dir", default="tf_apriltag_position")
-    parser.add_argument(
-        "--min-views",
-        type=int,
-        default=DEFAULT_MIN_VIEWS,
-        help="Minimum number of images required to triangulate a tag corner.",
-    )
-    parser.add_argument(
-        "--rms-tolerance",
-        type=float,
-        default=DEFAULT_RMS_TOL_PX,
-        help="Max corner reprojection RMS (pixels) before dropping a view.",
-    )
-    parser.add_argument(
-        "--tag-size-cm",
-        type=float,
-        default=DEFAULT_TAG_SIZE_CM,
-        help=(
-            "Known physical AprilTag side length in cm. Used to recover the "
-            "absolute scale of the COLMAP reconstruction."
-        ),
-    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-    project = Path(args.project_dir)
-    detections = Path(args.detections_dir)
-    output = Path(args.output_dir)
+    run_triangulation(
+        Path(args.project_dir),
+        Path(args.detections_dir),
+        Path(args.output_dir),
+    )
+
+
+def run_triangulation(
+    project: Path,
+    detections: Path,
+    output: Path,
+) -> None:
+    """Run AprilTag 3D triangulation, plane fitting, and scale estimation.
+
+    This is the entry point for callers that are not using the CLI.
+    Configuration is loaded from calibration.json inside the detections
+    directory (created with defaults on first run).
+    """
     output.mkdir(parents=True, exist_ok=True)
+
+    config: DetectConfig = load_calibration(detections, True)
+    LOG.info(
+        "Triangulation config: min_views=%d, rms_tolerance=%.3g px, "
+        "tag_size_cm=%.3g cm",
+        config.min_views,
+        config.rms_tolerance,
+        config.tag_size_cm,
+    )
 
     observations, camera_centers, _camera_forwards = load_observations(
         project, detections
@@ -605,12 +659,12 @@ def main() -> None:
         len(camera_centers),
     )
 
-    tags = triangulate_tags(observations, args.min_views, args.rms_tolerance)
+    tags = triangulate_tags(observations, config.min_views, config.rms_tolerance)
     LOG.info("Triangulated %d tags", len(tags))
     if not tags:
         raise RuntimeError(
-            "No tags were successfully triangulated; check --min-views and "
-            "the AprilTag JSON format."
+            "No tags were successfully triangulated; check min_views in "
+            "calibration.json and the AprilTag JSON format."
         )
 
     plane = fit_plane(tags)
@@ -627,12 +681,12 @@ def main() -> None:
             plane.rms_distance,
         )
 
-    scale = estimate_scale(tags, args.tag_size_cm)
+    scale = estimate_scale(tags, config.tag_size_cm)
     if scale is None:
         LOG.warning(
             "Scale estimation skipped: no tags with all 4 corners triangulated "
             "(needed to measure the known %.3g cm side length).",
-            args.tag_size_cm,
+            config.tag_size_cm,
         )
     else:
         LOG.info(
@@ -701,4 +755,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    triangulate_apriltags_cli()

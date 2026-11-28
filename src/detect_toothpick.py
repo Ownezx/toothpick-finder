@@ -22,7 +22,8 @@ class ToothpickNamespace(CommonNamespace):
 logger = logging.getLogger(__name__)
 
 
-def toothpick_cli():
+def detect_toothpick_cli():
+    """Parse CLI arguments and delegate to run_detection with plain values."""
     parser = argparse.ArgumentParser(
         description="This command line tool allows to detect lines in pictures. It is recommended to use a dataset folder with all the images within the same folder as a file to finetune will be created inside of it."
     )
@@ -41,32 +42,49 @@ def toothpick_cli():
     launch_arguments = cast(ToothpickNamespace, cast(object, launch_arguments))
     validate_arguments(launch_arguments)
 
-    logger.info(f"Staring program with input {launch_arguments.input}")
+    run_detection(
+        Path(launch_arguments.input),
+        Path(launch_arguments.output),
+        launch_arguments.debug,
+        launch_arguments.export_image,
+        launch_arguments.show_images,
+    )
 
-    input_is_dir = Path(launch_arguments.input).is_dir()
-    if not input_is_dir:
-        config = load_calibration(Path(launch_arguments.input).parent, True)
+
+def run_detection(
+    input_path: Path,
+    output_path: Path,
+    debug: bool,
+    export: bool,
+    show: bool,
+) -> None:
+    """Run toothpick detection over a single image or a directory of images.
+
+    This is the entry point for callers that are not using the CLI.
+    """
+    logger.info(f"Staring program with input {input_path}")
+
+    if not input_path.is_dir():
+        config = load_calibration(input_path.parent, True)
         handle_image(
-            launch_arguments.input,
-            launch_arguments.output,
-            launch_arguments.debug,
-            launch_arguments.export_image,
-            launch_arguments.show_images,
+            str(input_path),
+            str(output_path),
+            debug,
+            export,
+            show,
             config,
         )
         return
 
-    config = load_calibration(Path(launch_arguments.input), True)
-    for image in list(Path(launch_arguments.input).glob("*.jpg")) + list(
-        Path(launch_arguments.input).glob("*.jpeg")
-    ):
+    config = load_calibration(input_path, True)
+    for image in list(input_path.glob("*.jpg")) + list(input_path.glob("*.jpeg")):
         logger.info(f"Handling image {image}.")
         handle_image(
             str(image),
-            launch_arguments.output,
-            launch_arguments.debug,
-            launch_arguments.export_image,
-            launch_arguments.show_images,
+            str(output_path),
+            debug,
+            export,
+            show,
             config,
         )
 

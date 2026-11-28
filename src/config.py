@@ -1,4 +1,4 @@
-"""Configuration loading for the toothpick detector."""
+"""Configuration loading for the toothpick detector and AprilTag triangulation."""
 
 from __future__ import annotations
 
@@ -18,30 +18,63 @@ CALIBRATION_FILENAME = "calibration.json"
 
 @dataclass(slots=True)
 class DetectConfig:
-    """Configuration parameters for toothpick detection."""
+    """Configuration parameters for detection and 3D triangulation."""
 
-    # Hough transform
     line_width: int = 7
+    """Width of the morphological opening kernel (pixels); rejects features
+    thinner than the expected toothpick line width."""
+
     rho: int = 6
+    """Hough accumulator distance resolution (pixels)."""
+
     theta: float = np.pi / 180
+    """Hough accumulator angular resolution (radians)."""
+
     threshold: int = 200
+    """Minimum number of votes in the Hough accumulator to accept a line."""
+
     minLineLength: int = 100
+    """Minimum accepted segment length (pixels)."""
+
     maxLineGap: int = 10
+    """Maximum allowed gap between pixels on the same line (pixels)."""
 
-    # Visualisation
     overlay_color: tuple[int, int, int] = (255, 0, 255)
-    overlay_alpha: float = 1.0
+    """BGR colour used when drawing detected lines on the overlay image."""
 
-    # HSV masks
+    overlay_alpha: float = 1.0
+    """Blend weight for the overlay (0.0 = original, 1.0 = fully drawn lines)."""
+
     low_HSV_blacklist: tuple[int, int, int] = (35, 40, 40)
+    """Lower HSV bound of hues to remove from the image (e.g. vegetation).
+    OpenCV ranges: H in [0, 179], S and V in [0, 255]."""
+
     high_HSV_blacklist: tuple[int, int, int] = (90, 255, 255)
+    """Upper HSV bound of hues to remove from the image."""
 
     low_HSV_whitelist: tuple[int, int, int] = (100, 140, 60)
-    high_HSV_whitelist: tuple[int, int, int] = (150, 255, 255)
+    """Lower HSV bound of hues to keep (the toothpick colour)."""
 
-    # Duplicate line suppression
+    high_HSV_whitelist: tuple[int, int, int] = (150, 255, 255)
+    """Upper HSV bound of hues to keep."""
+
     duplicate_line_max_angle: int = 3
+    """Maximum angular difference (degrees) for two lines to be considered
+    duplicates."""
+
     duplicate_line_max_distance: int = 5
+    """Maximum endpoint-to-line distance (pixels) for two lines to be
+    considered duplicates."""
+
+    min_views: int = 2
+    """Minimum number of camera views required to triangulate a tag corner."""
+
+    rms_tolerance: float = 8.0
+    """Maximum corner reprojection RMS (pixels) before dropping a view."""
+
+    tag_size_cm: float = 4.0
+    """Known physical AprilTag side length (cm). Used to recover the absolute
+    scale of the COLMAP reconstruction (cm per COLMAP unit)."""
 
 
 DEFAULT_CONFIG = DetectConfig()
@@ -80,6 +113,9 @@ def _validate_and_merge(data: dict[str, Any]) -> DetectConfig:
             if not isinstance(value, (int, float)):
                 raise TypeError(f"{field.name!r} must be a float.")
             value = float(value)
+
+        else:
+            raise ValueError(f"Unhandled config field type for {field.name!r}")
 
         validated[field.name] = value
 

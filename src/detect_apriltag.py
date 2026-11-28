@@ -18,7 +18,8 @@ logger = logging.getLogger(__name__)
 detector = apriltag.apriltag("tagStandard41h12", threads=4)
 
 
-def apriltag_cli():
+def detect_apriltag_cli():
+    """Parse CLI arguments and delegate to run_detection with plain values."""
     parser = argparse.ArgumentParser(
         description="This command line tool allows to detect lines in pictures. It is recommended to use a dataset folder with all the images within the same folder as a file to finetune will be created inside of it."
     )
@@ -31,31 +32,30 @@ def apriltag_cli():
     launch_arguments = cast(CommonNamespace, cast(object, launch_arguments))
     validate_arguments(launch_arguments)
 
-    logger.info(f"Staring program with input {launch_arguments.input}")
+    run_detection(
+        Path(launch_arguments.input),
+        Path(launch_arguments.output),
+        launch_arguments.export_image,
+    )
 
-    input_is_dir = Path(launch_arguments.input).is_dir()
-    if not input_is_dir:
-        config = load_calibration(Path(launch_arguments.input).parent, True)
-        detection = detect_apriltag(
-            Path(launch_arguments.input),
-            Path(launch_arguments.output),
-            launch_arguments.export_image,
-            config,
-        )
+
+def run_detection(input_path: Path, output_path: Path, export: bool) -> None:
+    """Run AprilTag detection over a single image or a directory of images.
+
+    This is the entry point for callers that are not using the CLI.
+    """
+    logger.info(f"Staring program with input {input_path}")
+
+    if not input_path.is_dir():
+        config = load_calibration(input_path.parent, True)
+        detection = detect_apriltag(input_path, output_path, export, config)
         logger.debug(f"Detections : {detection}")
         return
 
-    config = load_calibration(Path(launch_arguments.input), True)
-    for image in list(Path(launch_arguments.input).glob("*.jpg")) + list(
-        Path(launch_arguments.input).glob("*.jpeg")
-    ):
+    config = load_calibration(input_path, True)
+    for image in list(input_path.glob("*.jpg")) + list(input_path.glob("*.jpeg")):
         logger.info(f"Handling image {image}.")
-        _ = detect_apriltag(
-            image,
-            Path(launch_arguments.output),
-            launch_arguments.export_image,
-            config,
-        )
+        _ = detect_apriltag(image, output_path, export, config)
 
 
 def detect_apriltag(
