@@ -831,7 +831,3 @@ def run_matching(
         n_intersections,
         output.resolve(),
     )
-
-
-if __name__ == "__main__":
-    match_toothpicks_cli()
