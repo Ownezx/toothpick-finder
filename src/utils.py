@@ -4,6 +4,9 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+LOG = logging.getLogger("utils")
+
+
 COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
 
 # Exceptions raised by pycolmap's C++ bindings and numpy for bad inputs.

@@ -24,7 +24,6 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import pycolmap
@@ -38,7 +37,7 @@ from utils import find_model_path
 # Constants
 # ---------------------------------------------------------------------------
 
-LOG = logging.getLogger("match_toothpicks")
+LOG = logging.getLogger("match_toothpick")
 
 JSON_SUFFIX = ".json"
 

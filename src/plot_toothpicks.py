@@ -35,7 +35,7 @@ from config import DetectConfig, load_calibration
 # Constants
 # ---------------------------------------------------------------------------
 
-LOG = logging.getLogger("show_estimation")
+LOG = logging.getLogger("plot_toothpicks")
 
 COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
 TOOTHPICK_FILENAME = "toothpick_lines_3d.json"
