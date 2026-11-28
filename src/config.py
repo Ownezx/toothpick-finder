@@ -92,6 +92,12 @@ class DetectConfig:
     """Upper bound on the number of observation pairs tested as 3D line
     hypotheses; caps runtime for large detection sets."""
 
+    # --- 3D plot display ---
+    toothpick_length_cm: float = 10.0
+    """Physical length drawn for each toothpick in the combined 3D plot (cm).
+    Only applied when a metric scale is available from AprilTag triangulation;
+    otherwise a scene-relative fallback is used."""
+
 
 DEFAULT_CONFIG = DetectConfig()
 

@@ -7,13 +7,14 @@ and tf-triangulate-apriltags. If AprilTag plane data is available, the scene
 is rebased so the fitted plane lies at z=0 and cameras sit at z>0 (the JSON
 files themselves stay in the original COLMAP frame). Toothpick "bases" — their
 intersections with the plane — are shown as distinct markers, and each
-toothpick is drawn as a finite segment of TOOTHPICK_LENGTH_CM starting at its
-base and extending toward the camera side.
+toothpick is drawn as a finite segment starting at its base and extending
+toward the camera side.
 
 If the AprilTag result includes a scale estimate (cm per COLMAP unit, derived
 from the known physical tag size), the plot is rendered in centimeters;
 otherwise it stays in arbitrary COLMAP units and the toothpick length falls
-back to a scene-relative value.
+back to a scene-relative value. The drawn toothpick length is taken from
+calibration.json in the config directory (default: tfd_toothpick_output).
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ import numpy as np
 import pycolmap
 from scipy.spatial import cKDTree
 
+from config import DetectConfig, load_calibration
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -37,9 +40,6 @@ LOG = logging.getLogger("show_estimation")
 COLMAP_MODEL_FILES = ("cameras.bin", "cameras.txt")
 TOOTHPICK_FILENAME = "toothpick_lines_3d.json"
 APRILTAG_FILENAME = "apriltag_3d.json"
-
-# Physical length drawn for each toothpick, from its plane base toward +z.
-TOOTHPICK_LENGTH_CM = 10.0  # cm
 
 # Plot style
 PLOT_FIGSIZE = (13, 10)
@@ -258,6 +258,7 @@ def save_plot(
     plane: dict | None,
     rebase: RebaseFrame | None,
     scale_cm: float | None,
+    toothpick_length_cm: float,
     output: Path,
     show: bool = False,
 ) -> None:
@@ -341,10 +342,10 @@ def save_plot(
     label_offset = scene_span * PLOT_LABEL_OFFSET_FRACTION
     arrow_len = scene_span * PLOT_CAMERA_ARROW_FRACTION
 
-    # Toothpick length: 5 cm if scale is known, otherwise a scene-relative
-    # fallback (matches the previous full-line span).
+    # Toothpick length: config value if scale is known, otherwise a
+    # scene-relative fallback (matches the previous full-line span).
     if scale_cm is not None:
-        toothpick_length = TOOTHPICK_LENGTH_CM
+        toothpick_length = toothpick_length_cm
     else:
         toothpick_length = 2.0 * max(
             scene_span * PLOT_HALF_LINE_FRACTION, PLOT_MIN_SPAN
@@ -352,7 +353,7 @@ def save_plot(
         LOG.warning(
             "No scale available; drawing toothpicks with a scene-relative "
             "length instead of %.1f cm.",
-            TOOTHPICK_LENGTH_CM,
+            toothpick_length_cm,
         )
 
     fig = plt.figure(figsize=PLOT_FIGSIZE)
@@ -547,7 +548,7 @@ def save_plot(
     ]
     if scale_cm is not None:
         info_lines.append(f"Scale: {scale_cm:.4g} cm per COLMAP unit")
-        info_lines.append(f"Toothpick length: {TOOTHPICK_LENGTH_CM:.1f} cm")
+        info_lines.append(f"Toothpick length: {toothpick_length_cm:.1f} cm")
     else:
         info_lines.append("Toothpick length: scene-relative (no scale)")
     if plane is not None:
@@ -591,7 +592,8 @@ def save_plot(
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
+def show_estimation_cli() -> None:
+    """Parse CLI arguments and delegate to run_show with plain values."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--project-dir", default="colmap_project")
     parser.add_argument(
@@ -606,6 +608,15 @@ def main() -> None:
         default="tf_apriltag_position",
         help="Directory containing apriltag_3d.json.",
     )
+    parser.add_argument(
+        "-c",
+        "--config-dir",
+        default="tfd_toothpick_output",
+        help=(
+            "Directory containing calibration.json (toothpick_length_cm, etc). "
+            "If missing, defaults are used."
+        ),
+    )
     parser.add_argument("-o", "--output-dir", default="tf_estimation_plot")
     parser.add_argument(
         "-s",
@@ -617,11 +628,43 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-    project = Path(args.project_dir)
-    toothpicks_dir = Path(args.toothpicks_dir)
-    apriltags_dir = Path(args.apriltags_dir)
-    output = Path(args.output_dir)
+    run_show(
+        Path(args.project_dir),
+        Path(args.toothpicks_dir),
+        Path(args.apriltags_dir),
+        Path(args.config_dir),
+        Path(args.output_dir),
+        args.show_figure,
+    )
+
+
+def run_show(
+    project: Path,
+    toothpicks_dir: Path,
+    apriltags_dir: Path,
+    config_dir: Path,
+    output: Path,
+    show: bool,
+) -> None:
+    """Build the combined 3D estimation plot.
+
+    This is the entry point for callers that are not using the CLI.
+    Configuration is loaded from calibration.json in `config_dir` when
+    present; otherwise defaults are used.
+    """
     output.mkdir(parents=True, exist_ok=True)
+
+    try:
+        config: DetectConfig = load_calibration(config_dir, create_if_missing=False)
+        LOG.info("Loaded config from %s", (config_dir).resolve())
+    except FileNotFoundError:
+        config = DetectConfig()
+        LOG.info(
+            "No calibration.json at %s; using defaults.",
+            (config_dir).resolve(),
+        )
+
+    LOG.info("Display config: toothpick_length_cm=%.3g cm", config.toothpick_length_cm)
 
     camera_centers, camera_forwards = load_cameras(project)
     LOG.info("Loaded %d COLMAP cameras", len(camera_centers))
@@ -642,8 +685,7 @@ def main() -> None:
     scale_cm = _extract_scale_cm(scale_data)
     if scale_cm is None:
         LOG.warning(
-            "No usable scale in %s; plotting in COLMAP units. Run "
-            "tf-triangulate-apriltags with --tag-size-cm to enable cm output.",
+            "No usable scale in %s; plotting in COLMAP units.",
             (apriltags_dir / APRILTAG_FILENAME).resolve(),
         )
     else:
@@ -664,11 +706,8 @@ def main() -> None:
         plane,
         rebase,
         scale_cm,
+        config.toothpick_length_cm,
         plot_output,
-        args.show_figure,
+        show,
     )
     LOG.info("Results written to: %s", output.resolve())
-
-
-if __name__ == "__main__":
-    main()
