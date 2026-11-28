@@ -6,6 +6,8 @@ Each detection file is named <image-filename>.json and contains:
     {"lines": [[x1, y1, x2, y2], ...]}
 
 Output 3D lines are infinite; 2D segment endpoints are observations only.
+Matched lines with nearby intersections on the metric AprilTag plane can be
+merged using ``toothpick_merge_distance_cm`` in calibration.json.
 
 If the AprilTag plane result is available (default: tf_apriltag_position/
 apriltag_3d.json), each toothpick's intersection with that plane is also
@@ -33,6 +35,7 @@ import pycolmap
 from numba import njit, prange
 from scipy.linalg import lstsq as sp_lstsq
 from scipy.linalg import svd as sp_svd
+from scipy.spatial import cKDTree
 
 from config import DetectConfig, load_calibration
 from utils import PYCOLMAP_ERRORS, find_model_path
@@ -193,6 +196,36 @@ def load_plane(plane_dir: Path) -> tuple[np.ndarray, np.ndarray] | None:
         return None
 
     return centroid, normal / n
+
+
+def load_metric_scale(plane_dir: Path) -> float | None:
+    """Load centimetres per COLMAP unit from the AprilTag triangulation JSON."""
+    path = plane_dir / APRILTAG_PLANE_FILENAME
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        LOG.warning("Cannot read AprilTag scale from %s: %s", path, exc)
+        return None
+
+    if not isinstance(payload, dict):
+        LOG.warning("Invalid AprilTag result format in %s", path)
+        return None
+
+    scale = payload.get("scale")
+    if not isinstance(scale, dict):
+        LOG.warning("No metric scale entry found in %s", path)
+        return None
+
+    try:
+        cm_per_colmap_unit = float(scale["cm_per_colmap_unit"])
+    except (KeyError, TypeError, ValueError) as exc:
+        LOG.warning("Malformed metric scale in %s: %s", path, exc)
+        return None
+
+    if not np.isfinite(cm_per_colmap_unit) or cm_per_colmap_unit <= 0.0:
+        LOG.warning("Invalid cm_per_colmap_unit in %s", path)
+        return None
+    return cm_per_colmap_unit
 
 
 def line_plane_intersection(
@@ -1331,6 +1364,126 @@ def match_lines(
     return results
 
 
+def merge_close_lines(
+    results: list[dict],
+    observations: list[Observation],
+    plane_centroid: np.ndarray,
+    plane_normal: np.ndarray,
+    distance_colmap_units: float,
+) -> tuple[list[dict], int]:
+    """Merge lines whose bases on the AprilTag plane are within the threshold.
+
+    Complete-link clustering ensures every pair of bases within a merged group
+    is at most the configured distance apart (no chain-merging). Each group is
+    refit from the union of its supporting 2D observations.
+    """
+    if len(results) < 2 or distance_colmap_units <= 0.0:
+        return results, 0
+
+    eligible_result_indices: list[int] = []
+    base_points: list[np.ndarray] = []
+    for result_index, result in enumerate(results):
+        intersection = line_plane_intersection(
+            np.asarray(result["point"], dtype=float),
+            np.asarray(result["direction"], dtype=float),
+            plane_centroid,
+            plane_normal,
+        )
+        if intersection is None:
+            continue
+        base_point, _ = intersection
+        eligible_result_indices.append(result_index)
+        base_points.append(base_point)
+
+    if len(base_points) < 2:
+        return results, 0
+
+    base_array = np.asarray(base_points)
+    close_pairs = cKDTree(base_array).query_pairs(
+        r=distance_colmap_units,
+        output_type="ndarray",
+    )
+    if close_pairs.size == 0:
+        return results, 0
+
+    pair_distances = np.linalg.norm(
+        base_array[close_pairs[:, 0]] - base_array[close_pairs[:, 1]], axis=1
+    )
+    pair_order = np.argsort(pair_distances, kind="stable")
+
+    # Greedy complete-link clustering: only combine groups when every cross-
+    # group pair is within the threshold. This avoids long chains of nearby
+    # bases collapsing into one group whose endpoints are much farther apart.
+    parent = list(range(len(base_points)))
+    members_by_root = {i: [i] for i in range(len(base_points))}
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for pair_index in pair_order:
+        a, b = (int(v) for v in close_pairs[pair_index])
+        root_a = find(a)
+        root_b = find(b)
+        if root_a == root_b:
+            continue
+
+        members_a = members_by_root[root_a]
+        members_b = members_by_root[root_b]
+        cross_distances = np.linalg.norm(
+            base_array[np.asarray(members_a), None, :]
+            - base_array[None, np.asarray(members_b), :],
+            axis=2,
+        )
+        if float(np.max(cross_distances)) <= distance_colmap_units + 1e-12:
+            parent[root_b] = root_a
+            members_by_root[root_a] = members_a + members_b
+            del members_by_root[root_b]
+
+    clusters: dict[int, list[int]] = defaultdict(list)
+    for root, local_members in members_by_root.items():
+        clusters[root] = [eligible_result_indices[i] for i in local_members]
+
+    # Lines with no finite plane intersection remain separate.
+    clustered_indices = set(eligible_result_indices)
+    output: list[tuple[int, dict]] = [
+        (i, result) for i, result in enumerate(results) if i not in clustered_indices
+    ]
+    merged_groups = 0
+
+    for members in clusters.values():
+        members.sort()
+        if len(members) == 1:
+            result_index = members[0]
+            output.append((result_index, results[result_index]))
+            continue
+
+        merged_groups += 1
+        support_indices = sorted(
+            {
+                observation_index
+                for result_index in members
+                for observation_index in results[result_index]["observations"]
+            }
+        )
+        point, direction = _fit_line(support_indices, observations)
+        output.append(
+            (
+                members[0],
+                {
+                    "point": point,
+                    "direction": direction,
+                    "observations": support_indices,
+                },
+            )
+        )
+
+    output.sort(key=lambda item: item[0])
+    return [result for _, result in output], merged_groups
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1412,12 +1565,13 @@ def run_matching(
     LOG.info(
         "Matching config: toothpick_min_views=%d, pixel_tolerance=%.3g px, "
         "toothpick_max_hypotheses=%d, min_image_overlap=%.1f%%, "
-        "min_shared_points=%d",
+        "min_shared_points=%d, merge_distance=%.3g cm",
         config.toothpick_min_views,
         config.pixel_tolerance,
         config.toothpick_max_hypotheses,
         config.toothpick_min_image_overlap_percent,
         config.toothpick_min_shared_points,
+        config.toothpick_merge_distance_cm,
     )
 
     # Load AprilTag plane first so intersections can be reported alongside lines.
@@ -1432,6 +1586,12 @@ def run_matching(
     else:
         plane_source = str((plane_dir / APRILTAG_PLANE_FILENAME).resolve())
         LOG.info("Loaded AprilTag plane for toothpick-plane intersection.")
+
+    cm_per_colmap_unit = (
+        load_metric_scale(plane_dir)
+        if config.toothpick_merge_distance_cm > 0.0 and plane_data is not None
+        else None
+    )
 
     observations, camera_centers, image_pair_overlaps = load_observations(
         project,
@@ -1454,6 +1614,34 @@ def run_matching(
         config.toothpick_max_hypotheses,
         image_pair_overlaps=image_pair_overlaps,
     )
+
+    original_line_count = len(results)
+    merged_groups = 0
+    merge_distance_colmap_units: float | None = None
+    merge_enabled = config.toothpick_merge_distance_cm > 0.0
+    if merge_enabled and plane_data is not None and cm_per_colmap_unit is not None:
+        merge_distance_colmap_units = (
+            config.toothpick_merge_distance_cm / cm_per_colmap_unit
+        )
+        results, merged_groups = merge_close_lines(
+            results,
+            observations,
+            plane_data[0],
+            plane_data[1],
+            merge_distance_colmap_units,
+        )
+        LOG.info(
+            "Merged %d close-base groups: %d lines reduced to %d (threshold %.3g cm)",
+            merged_groups,
+            original_line_count,
+            len(results),
+            config.toothpick_merge_distance_cm,
+        )
+    elif merge_enabled:
+        LOG.warning(
+            "Toothpick line merging skipped: a valid AprilTag plane and metric "
+            "scale are required. Set toothpick_merge_distance_cm=0 to disable it."
+        )
 
     serializable = []
     n_intersections = 0
@@ -1505,6 +1693,16 @@ def run_matching(
                         "shared triangulated COLMAP 3D points divided by the "
                         "smaller image's triangulated 3D-point count"
                     ),
+                },
+                "line_merging": {
+                    "enabled": merge_enabled
+                    and merge_distance_colmap_units is not None,
+                    "distance_cm": config.toothpick_merge_distance_cm,
+                    "distance_colmap_units": merge_distance_colmap_units,
+                    "criterion": "distance between intersections with the AprilTag plane",
+                    "input_line_count": original_line_count,
+                    "output_line_count": len(results),
+                    "merged_groups": merged_groups,
                 },
                 "lines": serializable,
             },

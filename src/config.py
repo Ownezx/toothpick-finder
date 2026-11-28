@@ -101,6 +101,11 @@ class DetectConfig:
     """Minimum number of shared triangulated COLMAP 3D points required between
     an image pair before testing toothpick observations from that pair."""
 
+    toothpick_merge_distance_cm: float = 0.4
+    """Merge matched toothpick lines whose intersections with the AprilTag
+    plane are within this distance in centimetres. Set to 0 to disable merging.
+    Requires a valid AprilTag plane and metric scale."""
+
     # --- 3D plot display ---
     toothpick_length_cm: float = 10.0
     """Physical length drawn for each toothpick in the combined 3D plot (cm).
@@ -161,6 +166,11 @@ def _validate_and_merge(data: dict[str, Any]) -> DetectConfig:
             )
         if field.name == "toothpick_min_shared_points" and value < 1:
             raise ValueError("'toothpick_min_shared_points' must be at least 1.")
+        if field.name == "toothpick_merge_distance_cm":
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(
+                    "'toothpick_merge_distance_cm' must be finite and non-negative."
+                )
 
         validated[field.name] = value
 
@@ -205,4 +215,17 @@ def load_calibration(
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in calibration file: {config_path}") from exc
 
-    return _validate_and_merge(raw)
+    config = _validate_and_merge(raw)
+
+    # Persist newly introduced settings into existing calibration files so
+    # users can discover and edit the new defaults without recreating config.
+    missing_fields = set(asdict(DEFAULT_CONFIG)) - set(raw)
+    if missing_fields:
+        with config_path.open("w", encoding="utf-8") as f:
+            json.dump(asdict(config), f, indent=4)
+        logger.info(
+            "Updated calibration file with default settings: %s",
+            ", ".join(sorted(missing_fields)),
+        )
+
+    return config
