@@ -194,15 +194,18 @@ def detect_lines(
         segments,
         max_angle_deg=config.toothpick_2d_merge_max_angle_deg,
         max_distance_px=config.toothpick_2d_merge_max_distance_px,
+        max_gap_px=config.toothpick_2d_merge_max_gap_px,
     )
     if len(merged_lines) < len(segments):
         logger.info(
             "Merged %d Hough segments into %d fitted toothpick lines "
-            "(maximum angle %.2f degrees, maximum separation %.2f px)",
+            "(maximum angle %.2f degrees, maximum separation %.2f px, "
+            "maximum gap %.2f px)",
             len(segments),
             len(merged_lines),
             config.toothpick_2d_merge_max_angle_deg,
             config.toothpick_2d_merge_max_distance_px,
+            config.toothpick_2d_merge_max_gap_px,
         )
     return merged_lines
 

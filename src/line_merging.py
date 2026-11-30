@@ -45,6 +45,7 @@ def _pair_distance(
     fits: list[_Fit],
     max_angle_deg: float,
     max_distance_px: float,
+    max_gap_px: float,
 ) -> float:
     """Return a normalized distance for SciPy complete-link clustering."""
     center_a, direction_a, _ends_a, _residual_a = fits[index_a]
@@ -63,9 +64,34 @@ def _pair_distance(
     distance_b = norm(relative_b - projected_b[:, None] * direction_a, axis=1).max()
     separation = float(max(distance_a, distance_b))
 
+    # Measure the empty space between the finite segment extents along their
+    # shared direction. Perpendicular distance alone treats two separated,
+    # perfectly collinear toothpicks as duplicates, because both lie on the
+    # same infinite line. Align direction signs before averaging so segments
+    # with opposite endpoint ordering are handled identically.
+    aligned_direction_b = direction_b
+    if float(direction_a @ aligned_direction_b) < 0.0:
+        aligned_direction_b = -aligned_direction_b
+    common_direction = direction_a + aligned_direction_b
+    common_norm = norm(common_direction)
+    if common_norm > _ZERO_TOL:
+        common_direction = common_direction / common_norm
+    else:
+        common_direction = direction_a
+
+    projected_a = points[index_a] @ common_direction
+    projected_b = points[index_b] @ common_direction
+    interval_a = (float(projected_a.min()), float(projected_a.max()))
+    interval_b = (float(projected_b.min()), float(projected_b.max()))
+    gap = max(
+        0.0,
+        max(interval_a[0], interval_b[0]) - min(interval_a[1], interval_b[1]),
+    )
+
     return max(
         _threshold_ratio(angle_deg, max_angle_deg),
         _threshold_ratio(separation, max_distance_px),
+        _threshold_ratio(gap, max_gap_px),
     )
 
 
@@ -74,12 +100,16 @@ def merge_hough_lines(
     *,
     max_angle_deg: float,
     max_distance_px: float,
+    max_gap_px: float = 0.0,
 ) -> list[list[int]]:
-    """Cluster near-collinear segments and refit each group from all endpoints.
+    """Cluster compatible segments and refit each group from all endpoints.
 
     SciPy's complete-link hierarchical clustering prevents chaining: every
-    pair of original segments in a cluster must satisfy both configured limits.
-    The merged segment is then refitted with total least squares (SVD).
+    pair of original segments in a cluster must satisfy all configured limits.
+    In addition to angle and perpendicular separation, finite segment extents
+    must overlap, touch, or be within ``max_gap_px`` along their shared axis.
+    This prevents distinct, disjoint toothpicks on the same infinite line from
+    being merged. The merged segment is refitted with total least squares (SVD).
     """
     if not segments:
         return []
@@ -99,6 +129,7 @@ def merge_hough_lines(
             fits,
             max_angle_deg,
             max_distance_px,
+            max_gap_px,
         ),
     )
     hierarchy = linkage(distances, method="complete")

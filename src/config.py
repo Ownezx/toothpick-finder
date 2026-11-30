@@ -66,6 +66,11 @@ class DetectConfig:
     """Maximum perpendicular separation (pixels) between 2D toothpick
     detections that may be merged. Merged endpoints are refitted by PCA."""
 
+    toothpick_2d_merge_max_gap_px: float = 50.0
+    """Maximum longitudinal gap (pixels) between finite 2D segments that may
+    be merged. A value of 0 only allows overlapping or touching segments,
+    preventing separate collinear toothpicks from being joined."""
+
     # --- AprilTag 3D triangulation ---
     tag_min_views: int = 2
     """Minimum number of camera views required to triangulate an AprilTag
@@ -176,11 +181,10 @@ def _validate_and_merge(data: dict[str, Any]) -> DetectConfig:
                 raise ValueError(
                     "'toothpick_2d_merge_max_angle_deg' must be between 0 and 90."
                 )
-        if field.name == "toothpick_2d_merge_max_distance_px":
+        if field.name == "toothpick_2d_merge_max_gap_px":
             if not np.isfinite(value) or value < 0.0:
                 raise ValueError(
-                    "'toothpick_2d_merge_max_distance_px' must be finite and "
-                    "non-negative."
+                    "'toothpick_2d_merge_max_gap_px' must be finite and non-negative."
                 )
 
         validated[field.name] = value
@@ -226,17 +230,4 @@ def load_calibration(
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in calibration file: {config_path}") from exc
 
-    config = _validate_and_merge(raw)
-
-    # Persist newly introduced settings and normalize legacy field names.
-    missing_fields = set(asdict(DEFAULT_CONFIG)) - set(raw)
-    if missing_fields:
-        with config_path.open("w", encoding="utf-8") as f:
-            json.dump(asdict(config), f, indent=4)
-        updated_fields = sorted(missing_fields)
-        logger.info(
-            "Updated calibration file with current settings: %s",
-            ", ".join(updated_fields),
-        )
-
-    return config
+    return _validate_and_merge(raw)
