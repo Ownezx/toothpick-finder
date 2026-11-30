@@ -1,7 +1,6 @@
 import argparse
 import json
 import logging
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -11,6 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from config import DetectConfig, load_calibration
+from line_merging import merge_hough_lines
 from utils import (
     CommonNamespace,
     add_common_arguments,
@@ -189,55 +189,22 @@ def detect_lines(
     if lines is None:
         return []
 
-    def line_angle(line) -> float:
-        x1, y1, x2, y2 = line
-        return math.atan2(y2 - y1, x2 - x1)
-
-    def point_to_line_distance(point, line):
-        px, py = point
-        x1, y1, x2, y2 = line
-
-        return abs((y2 - y1) * px - (x2 - x1) * py + x2 * y1 - y2 * x1) / math.sqrt(
-            (y2 - y1) ** 2 + (x2 - x1) ** 2
+    segments = [np.asarray(line[0], dtype=float).reshape(2, 2) for line in lines]
+    merged_lines = merge_hough_lines(
+        segments,
+        max_angle_deg=config.toothpick_2d_merge_max_angle_deg,
+        max_distance_px=config.toothpick_2d_merge_max_distance_px,
+    )
+    if len(merged_lines) < len(segments):
+        logger.info(
+            "Merged %d Hough segments into %d fitted toothpick lines "
+            "(maximum angle %.2f degrees, maximum separation %.2f px)",
+            len(segments),
+            len(merged_lines),
+            config.toothpick_2d_merge_max_angle_deg,
+            config.toothpick_2d_merge_max_distance_px,
         )
-
-    def line_length(line):
-        return math.sqrt((line[2] - line[0]) ** 2 + (line[3] - line[1]) ** 2)
-
-    # This can be improved both for speed and accuracy. Taking the longest line is a bit silly.
-    # Filter lines to get the longest one
-    filtered_lines = []
-    for i in range(len(lines)):
-        line = lines[i][0]
-
-        angle = line_angle(line)
-
-        duplicate = False
-        for k in range(len(filtered_lines)):
-            other_line = filtered_lines[k]
-            other_angle = line_angle(other_line)
-
-            if math.fabs(angle - other_angle) > config.duplicate_line_max_angle:
-                continue
-
-            # Check distance between extremities
-            distances = [
-                point_to_line_distance((line[0], line[1]), other_line),
-                point_to_line_distance((line[2], line[3]), other_line),
-                point_to_line_distance((other_line[0], other_line[1]), line),
-                point_to_line_distance((other_line[2], other_line[3]), line),
-            ]
-
-            if max(distances) < config.duplicate_line_max_distance:
-                duplicate = True
-                if line_length(line) > line_length(other_line):
-                    filtered_lines[k] = line
-                break
-
-        if not duplicate:
-            filtered_lines.append(line)
-
-    return [line.tolist() for line in filtered_lines]
+    return merged_lines
 
 
 def generate_result_image(input: str | np.ndarray, lines: list[list[int]], config):

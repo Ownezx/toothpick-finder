@@ -58,13 +58,13 @@ class DetectConfig:
     high_HSV_whitelist: tuple[int, int, int] = (150, 255, 255)
     """Upper HSV bound of hues to keep."""
 
-    duplicate_line_max_angle: int = 3
-    """Maximum angular difference (degrees) for two lines to be considered
-    duplicates."""
+    toothpick_2d_merge_max_angle_deg: float = 10.0
+    """Maximum orientation difference (degrees) between 2D toothpick
+    detections that may be merged."""
 
-    duplicate_line_max_distance: int = 5
-    """Maximum endpoint-to-line distance (pixels) for two lines to be
-    considered duplicates."""
+    toothpick_2d_merge_max_distance_px: float = 50.0
+    """Maximum perpendicular separation (pixels) between 2D toothpick
+    detections that may be merged. Merged endpoints are refitted by PCA."""
 
     # --- AprilTag 3D triangulation ---
     tag_min_views: int = 2
@@ -171,6 +171,17 @@ def _validate_and_merge(data: dict[str, Any]) -> DetectConfig:
                 raise ValueError(
                     "'toothpick_merge_distance_cm' must be finite and non-negative."
                 )
+        if field.name == "toothpick_2d_merge_max_angle_deg":
+            if not np.isfinite(value) or not 0.0 <= value <= 90.0:
+                raise ValueError(
+                    "'toothpick_2d_merge_max_angle_deg' must be between 0 and 90."
+                )
+        if field.name == "toothpick_2d_merge_max_distance_px":
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(
+                    "'toothpick_2d_merge_max_distance_px' must be finite and "
+                    "non-negative."
+                )
 
         validated[field.name] = value
 
@@ -217,15 +228,15 @@ def load_calibration(
 
     config = _validate_and_merge(raw)
 
-    # Persist newly introduced settings into existing calibration files so
-    # users can discover and edit the new defaults without recreating config.
+    # Persist newly introduced settings and normalize legacy field names.
     missing_fields = set(asdict(DEFAULT_CONFIG)) - set(raw)
     if missing_fields:
         with config_path.open("w", encoding="utf-8") as f:
             json.dump(asdict(config), f, indent=4)
+        updated_fields = sorted(missing_fields)
         logger.info(
-            "Updated calibration file with default settings: %s",
-            ", ".join(sorted(missing_fields)),
+            "Updated calibration file with current settings: %s",
+            ", ".join(updated_fields),
         )
 
     return config
